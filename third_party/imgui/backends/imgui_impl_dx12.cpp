@@ -497,8 +497,13 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
         ID3D12Resource* pTexture = nullptr;
-        bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pTexture));
+        if (FAILED(bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pTexture))) || pTexture == nullptr)
+        {   // (BrickIt: no crash, the texture is created again next frame)
+            bd->InitInfo.SrvDescriptorFreeFn(&bd->InitInfo, backend_tex->hFontSrvCpuDescHandle, backend_tex->hFontSrvGpuDescHandle);
+            IM_DELETE(backend_tex);
+            return;
+        }
 
         // Create SRV
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;
@@ -571,11 +576,22 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
 
             HRESULT hr = bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&bd->pTexUploadBuffer));
-            IM_ASSERT(SUCCEEDED(hr));
+            if (FAILED(hr) || bd->pTexUploadBuffer == nullptr)   // (BrickIt: device removed / out of memory: no crash, tried again next frame)
+            {
+                bd->pTexUploadBuffer = nullptr;
+                bd->pTexUploadBufferSize = 0;
+                return;
+            }
 
             D3D12_RANGE range = {0, upload_size};
             hr = bd->pTexUploadBuffer->Map(0, &range, &bd->pTexUploadBufferMapped);
-            IM_ASSERT(SUCCEEDED(hr));
+            if (FAILED(hr) || bd->pTexUploadBufferMapped == nullptr)
+            {
+                SafeRelease(bd->pTexUploadBuffer);
+                bd->pTexUploadBufferMapped = nullptr;
+                bd->pTexUploadBufferSize = 0;
+                return;
+            }
             bd->pTexUploadBufferSize = upload_size;
         }
 
