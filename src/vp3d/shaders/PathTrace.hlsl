@@ -195,7 +195,7 @@ Surf MakeSurf(GpuMaterial m, Hit h) {
     s.spec = m.specular;
     s.trans = m.transmission;
     s.ior = m.ior;
-    s.sss = m.subsurface;
+    s.sss = F.sssScale > 0 ? m.subsurface : 0.0;   // (sssScale 0: no random walk, the diffuse takes it all)
     s.sssR = m.sssRadius;
     s.emission = m.emission;
     s.bevel = m.bevelRadius;
