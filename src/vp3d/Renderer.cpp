@@ -2148,6 +2148,8 @@ uint32_t renderSignature(const RenderSettings& rs) {
     mix(&rs.filterGlossy, sizeof(float));
     mix(&rs.indirectClamp, sizeof(float));
     mix(&rs.sssScale, sizeof(float));
+    mix(&rs.envSpecBoost, sizeof(float));
+    mix(&rs.bgOverride, sizeof(rs.bgOverride));
     mix(&rs.lightScale, sizeof(float));
     return h;
 }
@@ -2428,6 +2430,8 @@ void Renderer::render(const Scene& scene, const RenderSettings& rs, const ViewRe
     fc.traceStride = (rs.traceStride == 4 && m_sampleIndex > 0) ? 4u : 1u;
     fc.fireflyClamp = rs.fireflyClamp;
     fc.sssScale = rs.sssScale;
+    fc.envSpecBoost = rs.envSpecBoost;
+    fc.bgOverride = rs.bgOverride;
     fc.gridScale = scene.gridScale;
     fc.gridLine = scene.gridLine;
     fc.gridFadeX = scene.gridFade.x;

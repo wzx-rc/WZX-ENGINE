@@ -381,6 +381,7 @@ float3 EnvironmentRough(float3 d, float rough) {
 
 // What the camera sees where no object is hit (the HDRI can be hidden from the camera and still light the scene).
 float3 Background(float3 d) {
+    if (!EnvEnabled() && F.bgOverride.x >= 0) return F.bgOverride;   // (BrickIt: a dark stage, the sky lights it only)
     if (EnvEnabled() && !(F.flags & FRAME_FLAG_ENV_VISIBLE)) return Gradient(d);
     return Environment(d);
 }
@@ -645,11 +646,13 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
     // cross glass, see ShadowTransmittance): a path that crossed glass after such a surface does not add it again.
     bool neeDone = false, viaGlass = false;
     bool roughSeen = false;   // a rough (diffuse-like) bounce happened: see filterGlossy below
+    bool glossyLast = false;  // the last bounce took a sharp lobe (varnish, smooth specular): F.envSpecBoost
     uint mask = 0xFF & ~MASK_LIGHT_HIDDEN;
     for (uint bounce = 0; bounce <= F.maxBounces; ++bounce) {
         Hit h;
         if (!TraceClosest(o, d, 1e30, mask, h)) {
             float3 env = bounce == 0 ? Background(d) : Environment(d);
+            if (bounce == 1 && glossyLast) env *= max(F.envSpecBoost, 0.0);   // (the first reflection seen by the camera)
             float w = 1.0;
             if (EnvEnabled() && bounce > 0 && envNeeDone) {   // the HDRI was also sampled by next-event estimation: MIS
                 if (viaGlass && neeDone) w = 0.0;
@@ -758,12 +761,15 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
             prevPdf = max(dot(h.N, L), 1e-4) / PI;
         } else {
             float pCoat = CoatProbability(s);
+            glossyLast = false;
             if (Rnd(rng) < pCoat) {
                 float3 H = SampleGGXHalf(h.N, V, Alpha(s.coatRough), Rnd2(rng));
                 L = reflect(-V, H);
+                glossyLast = s.coatRough < 0.2;
             } else if (u < pSpec) {
                 float3 H = SampleGGXHalf(h.N, V, Alpha(s.rough), Rnd2(rng));
                 L = reflect(-V, H);
+                glossyLast = s.rough < 0.3;
             } else {
                 L = CosineHemisphere(h.N, Rnd2(rng));
             }

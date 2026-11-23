@@ -44,6 +44,8 @@ struct RenderSettings {
     float filterGlossy = 0.0f;     // minimum roughness of glossy surfaces seen after a rough bounce (0 = exact; >0 removes caustic fireflies)
     float indirectClamp = 0.0f;    // caps each light contribution after a rough bounce (0 = off; temporal: fewer sparkles)
     float sssScale = 1.0f;
+    float envSpecBoost = 1.0f;
+    float3 bgOverride = float3(-1.0f, 0.0f, 0.0f);   // path tracing without HDRI: the background seen by the camera (x < 0: the sky gradient)   // path tracing: the HDRI seen in sharp reflections x this (FrameConstants::envSpecBoost)
     float lightScale = 1.0f;
     float vignette = 0.12f;
     bool raster = false;
