@@ -4,7 +4,7 @@
 
 namespace app {
 
-static const int kSrvSlots = 256;
+static const int kSrvSlots = 1024;   // (BrickIt: 300 thumbnails of the library + icons, Wzx 23/11/2026: cards left empty)
 static ImGuiLayer* g_layer = nullptr;
 
 // --------------------------------------------------------------------------- descriptors
