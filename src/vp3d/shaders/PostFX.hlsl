@@ -52,7 +52,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     // mode 2: bloom over slot 4, into the output
     const float3 c = gTex[4][p].rgb;
-    if (P.bloom <= 0) { gTex[SLOT_OUTPUT][p] = float4(c, 1); return; }
+    const float glare = P.focus;   // (mode 2: the last constant is the glare, RenderSettings::glare)
+    if (P.bloom <= 0 && glare <= 0) { gTex[SLOT_OUTPUT][p] = float4(c, 1); return; }
     const float h = (float)F.resolution.y;
     float3 glow = 0;
     float wsum = 0;
@@ -67,5 +68,21 @@ void main(uint3 id : SV_DispatchThreadID) {
             wsum += wr;
         }
     }
-    gTex[SLOT_OUTPUT][p] = float4(saturate(c + glow / wsum * P.bloom * 4.0), 1);
+    float3 outc = c + glow / max(wsum, 1e-4) * P.bloom * 4.0;
+    if (glare > 0) {   // the glare: the highlights (above 0.9) gathered much wider (up to 9 % of the height), faint and soft
+        float3 wide = 0;
+        float ws = 0;
+        [unroll] for (int gr = 0; gr < 3; ++gr) {
+            const float rad = h * (0.03 + 0.03 * gr);
+            const float wr = 1.0 / (1.0 + gr);
+            [unroll] for (int k = 0; k < 16; ++k) {
+                const float a = (k + 0.37 * gr) * 0.392699082;
+                const int2 q = clamp(p + int2(round(float2(cos(a), sin(a)) * rad)), int2(0, 0), mx);
+                wide += max(gTex[4][q].rgb - 0.9, 0.0) * wr;
+                ws += wr;
+            }
+        }
+        outc += wide / ws * glare * 10.0;
+    }
+    gTex[SLOT_OUTPUT][p] = float4(saturate(outc), 1);
 }

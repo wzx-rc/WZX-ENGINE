@@ -729,6 +729,9 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
                 L = refract(-V, H, eta);
                 if (dot(L, L) < 1e-6) reflected = true;
             }
+            // The glass absorbed by its thickness (F.glassDepth, BrickIt 24/11/2026): the ray reaches the inside of a
+            // face after h.t in the glass; its colour is the base colour at the thickness glassDepth.
+            if (!h.front && F.glassDepth > 0) thr *= pow(max(s.base, 1e-3), min(h.t / F.glassDepth, 8.0));
             if (reflected) {
                 L = reflect(-V, H);
                 if (dot(L, h.Ng) <= 0) break;
@@ -736,7 +739,7 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
             } else {
                 if (dot(L, h.Ng) >= 0) break;
                 o = OffsetRay(h.P, -h.Ng);
-                if (h.front) thr *= s.base;
+                if (h.front && F.glassDepth <= 0) thr *= s.base;
             }
             d = normalize(L);
             specPrev = true;

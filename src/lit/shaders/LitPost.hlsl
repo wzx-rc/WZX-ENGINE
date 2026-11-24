@@ -37,6 +37,7 @@ float4 PSPost(PostOut i) : SV_Target {
     float3 mapped;
     if (gTonemapper == 1) mapped = AgX(color, 0);
     else if (gTonemapper == 2) mapped = AgX(color, 1);
+    else if (gTonemapper == 4) mapped = Filmic(color);
     else if (gTonemapper == 3) mapped = saturate(color);
     else mapped = ACESFitted(color);
     return float4(ToSRGB(mapped), 1.0);

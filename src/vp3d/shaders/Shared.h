@@ -112,7 +112,7 @@ struct FrameConstants {
     float envSpecBoost; float3 bgOverride;   // path tracing: the HDRI seen in a sharp reflection (varnish, mirror) x this (1 = physical; BrickIt: the reflections of the HQ with a dimmer room light); bgOverride: without HDRI, what the camera sees where nothing is hit (x < 0: the sky gradient), the gradient then lighting the scene only   // gridFade: radial fade of the grid (Scene::gridFade)   // sharpening of the tone mapper (0 = off): the image rendered at a reduced scale, then enlarged
     // DLSS Ray Reconstruction (moving view of the progressive mode, Renderer::render): the sub-pixel position of the
     // single sample of each pixel (0..1, jitterOn = 1) instead of the pixel centre of a first sample
-    float jitterX; float jitterY; uint jitterOn; float padJitter;
+    float jitterX; float jitterY; uint jitterOn; float glassDepth;   // glassDepth: RenderSettings::glassDepth (0 = the glass tinted once, where the light enters)
     // Adaptive sampling (FRAME_FLAG_ADAPTIVE): a pixel with at least adaptMinSpp samples whose estimated error is under
     // adaptThreshold gets no more samples; maxSamplesPx: the samples cap (heat map scale)
     float adaptThreshold; uint adaptMinSpp; uint maxSamplesPx; float padAdapt;

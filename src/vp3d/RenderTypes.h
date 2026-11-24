@@ -82,7 +82,12 @@ struct RenderSettings {
     float selectionFill = 0.15f;
     float sharpen = 0.0f;
     float dof = 0.0f;     // raster views: depth of field (0 = off, 1 = a blur of 24 px at twice the focus distance)
-    float bloom = 0.0f;   // raster views: the glow of the bright parts (0 = off)
+    float bloom = 0.0f;   // the glow of the bright parts (0 = off); raster views, and the path tracer at half strength
+    float glare = 0.0f;   // a wide, soft glow of the highlights over the bloom (0 = off)
+    // Path tracing, glass: > 0, the colour of a glass comes from the distance travelled inside it (Beer-Lambert): the
+    // base colour is what this thickness (scene units) lets through, a thin pane is paler, a thick part deeper.
+    // 0: the base colour once, where the light enters (whatever the thickness).
+    float glassDepth = 0.0f;
     bool stillAA = false; // raster view of the probes (HQ): a still image accumulates jittered frames (supersampling), MSAA while it moves           // tone mapper: contrast adaptive sharpening (an image rendered below the window size)    // selection style 2 (BrickIt): the white veil over the selected objects (post, after the lighting)
     float pixelScale = 1.0f;        // render pixels per screen pixel (viewport supersampling): lines and the glow keep their size
     // raster: screen-space ambient occlusion (radius in scene units), multiplied into the image before the tone mapping

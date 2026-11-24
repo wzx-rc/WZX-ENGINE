@@ -218,7 +218,7 @@ bool Renderer::init(HWND hwnd, uint32_t width, uint32_t height, const std::wstri
 // pixel against the TLAS (no depth target in the raster passes). Expects the compute root signature bound.
 void Renderer::recordPostFx(const Scene& scene, const RenderSettings& rs, UINT gx, UINT gy, bool depthOk) {
     const bool dof = rs.dof > 0 && depthOk && m_tlas.res && m_asThisFrame;
-    if ((!dof && rs.bloom <= 0) || !m_psoPostFx) return;
+    if ((!dof && rs.bloom <= 0 && rs.glare <= 0) || !m_psoPostFx) return;
     uavBarrier();
     m_cmd->SetPipelineState(m_psoPostFx.Get());
     float focus = std::max(scene.camera.focusDistance, 1e-3f);   // (BrickIt: Réglages › Mise au point)
@@ -238,6 +238,7 @@ void Renderer::recordPostFx(const Scene& scene, const RenderSettings& rs, UINT g
     m_cmd->Dispatch(gx, gy, 1);
     uavBarrier();
     pc[0] = 2u;
+    memcpy(&pc[3], &rs.glare, 4);   // (mode 2: the last constant is the glare)
     m_cmd->SetComputeRoot32BitConstants(1, 4, pc, 0);
     m_cmd->Dispatch(gx, gy, 1);
 }
@@ -2200,6 +2201,7 @@ uint32_t renderSignature(const RenderSettings& rs) {
     mix(&rs.indirectClamp, sizeof(float));
     mix(&rs.sssScale, sizeof(float));
     mix(&rs.envSpecBoost, sizeof(float));
+    mix(&rs.glassDepth, sizeof(float));
     mix(&rs.bgOverride, sizeof(rs.bgOverride));
     mix(&rs.lightScale, sizeof(float));
     return h;
@@ -2487,6 +2489,7 @@ void Renderer::render(const Scene& scene, const RenderSettings& rs, const ViewRe
     fc.fireflyClamp = rs.fireflyClamp;
     fc.sssScale = rs.sssScale;
     fc.envSpecBoost = rs.envSpecBoost;
+    fc.glassDepth = rs.glassDepth;
     fc.bgOverride = rs.bgOverride;
     fc.gridScale = scene.gridScale;
     fc.gridLine = scene.gridLine;
@@ -2837,7 +2840,7 @@ void Renderer::render(const Scene& scene, const RenderSettings& rs, const ViewRe
     // Bloom of the path traced image, as the raster views (BrickIt 24/11/2026: « un impact de lumière plus fort en HQ »:
     // its highlights bloomed, those of the path tracer did not). PostFX works through TEX_DENOISE_B: an a-trous image
     // kept there (a converged view) is redone at the next frame.
-    if (rs.bloom > 0 && !rs.ddgi && m_psoPostFx && toBackBuffer) {
+    if ((rs.bloom > 0 || rs.glare > 0) && !rs.ddgi && m_psoPostFx && toBackBuffer) {
         RenderSettings bs = rs;
         bs.dof = 0.0f;
         recordPostFx(scene, bs, gx, gy, false);

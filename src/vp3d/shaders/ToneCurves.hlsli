@@ -13,6 +13,30 @@ float3 ACESFitted(float3 x) {
     return saturate(x);
 }
 
+// Filmic (BrickIt 24/11/2026, view transform 4; the look asked for: an Octane / FStorm kind of image): Hajime
+// Uchimura's curve (Gran Turismo): a toe, a straight middle that keeps the colours as they are (no desaturation of the
+// mid tones, unlike ACES), a long soft shoulder for the highlights. The very bright colours then go to white
+// progressively (their hue kept until then) instead of clipping channel by channel.
+float3 FilmicCurve(float3 x) {
+    const float P = 1.0, a = 1.0, m = 0.25, l = 0.25, c = 1.5, b = 0.0;
+    const float l0 = ((P - m) * l) / a, S0 = m + l0, S1 = m + a * l0, C2 = (a * P) / (P - S1), CP = -C2 / P;
+    const float3 w0 = 1.0 - smoothstep(0.0, m, x), w2 = step(m + l0, x), w1 = 1.0 - w0 - w2;
+    const float3 T = m * pow(max(x, 0.0) / m, c) + b, S = P - (P - S1) * exp(CP * (x - S0)), L = m + a * (x - m);
+    return T * w0 + L * w1 + S * w2;
+}
+float3 Filmic(float3 x) {
+    x = max(x, 0.0) * 0.7;   // (with the curve above: the mid tones of ACES (0.18 -> 0.108, 0.8 -> 0.55), brighter highlights)
+    const float peak = max(x.r, max(x.g, x.b));
+    if (peak <= 1e-6) return 0;
+    // the curve on the brightest channel, the others in proportion: the hue is kept; past the shoulder the colour
+    // slides to white (what a film or a sensor does)
+    const float mapped = FilmicCurve(peak.xxx).x;
+    float3 c = x * (mapped / peak);
+    const float over = saturate((peak - 0.9) / 4.0);
+    c = lerp(c, mapped.xxx, over * over * (3.0 - 2.0 * over) * 0.85);
+    return saturate(c);
+}
+
 // AgX (Troy Sobotka), polynomial fit by Benjamin Wrensch. look: 0 base, 1 punchy.
 float3 AgXContrast(float3 x) {
     float3 x2 = x * x, x4 = x2 * x2;

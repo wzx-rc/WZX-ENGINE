@@ -55,6 +55,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (T.tonemapper == 1) mapped = AgX(color, 0);
     else if (T.tonemapper == 2) mapped = AgX(color, 1);
     else if (T.tonemapper == 3) mapped = saturate(color);
+    else if (T.tonemapper == 4) mapped = Filmic(color);
     else mapped = ACESFitted(color);
     float3 c = ToSRGB(mapped);
     if (!T.raster && (F.flags & FRAME_FLAG_SPP_MAP)) {   // samples per pixel (adaptive sampling): blue few ... red as many as the frame
