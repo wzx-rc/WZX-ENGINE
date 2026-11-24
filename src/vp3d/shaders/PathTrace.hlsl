@@ -579,44 +579,47 @@ float3 DirectLight(Surf s, Hit h, float3 V, bool lambertOnly, inout uint rng) {
 // Random-walk subsurface scattering. On success `h` becomes the exit point,
 // with normals facing outwards.
 
+// (BrickIt 24/11/2026, Wzx: « pas de contours blancs, un beau SSS diffus à la couleur de la brique ».) The former walk
+// took its colour from the absorption along the path (albedo inversion): a short path, across an edge or a thin wall,
+// came out nearly white, whatever the colour (white rims on dark bricks), and the light that crossed the wall of a
+// hollow brick was lost in its dark inside (the bricks darkened). Now:
+//  - the light takes the colour of the surface where it enters (the diffuse colour), once;
+//  - it walks in a nearly white medium whose mean free path is the radius (one radius for the three channels: no hue
+//    shift), so it comes out softened around its entry point, in the colour of the brick;
+//  - the wall facing the one it entered by (the inside of a hollow brick, the other face of a plate) sends it back in:
+//    it leaves by the face it came in or by a neighbouring one (edges and corners glow softly), never into the inside;
+//  - nothing is absorbed on the way: the SSS softens the light, it does not darken the brick.
 bool RandomWalk(inout Hit h, Surf s, inout float3 thr, inout uint rng) {
-    float3 radius = max(s.sssR * F.sssScale, 1e-4);
-    float3 sigmaT = 1.0 / radius;
-    float3 A = saturate(s.base);
-    float3 k = 4.09712 + 4.20863 * A - sqrt(9.59217 + 41.6808 * A + 17.7126 * A * A);
-    float3 alpha = saturate(1.0 - k * k);
-    float3 sigmaS = sigmaT * alpha;
+    const float3 r3 = max(s.sssR * F.sssScale, 1e-4);
+    const float radius = (r3.x + r3.y + r3.z) / 3.0;
+    const float3 nIn = h.Ng;
+    thr *= saturate(s.base);
 
     float3 pos = OffsetRay(h.P, -h.Ng);
     float3 dir = CosineHemisphere(-h.Ng, Rnd2(rng));
-    for (uint i = 0; i < 96; ++i) {
-        uint c = min((uint)(Rnd(rng) * 3.0), 2u);
-        float st = c == 0 ? sigmaT.x : (c == 1 ? sigmaT.y : sigmaT.z);
-        float t = -log(max(1.0 - Rnd(rng), 1e-7)) / st;
+    for (uint i = 0; i < 64; ++i) {
+        const float t = -log(max(1.0 - Rnd(rng), 1e-7)) * radius;
         Hit e;
         if (TraceClosest(pos, dir, t, MASK_OPAQUE, e)) {
-            float3 T = exp(-sigmaT * e.t);
-            float pdf = (T.x + T.y + T.z) / 3.0;
-            thr *= T / max(pdf, 1e-8);
-            // e normals face the ray (inwards); flip to outward.
-            e.N = -e.N;
+            // e normals face the ray (inwards)
+            if (dot(-e.Ng, nIn) < -0.3) {   // the opposite wall: back in
+                pos = OffsetRay(e.P, e.Ng);
+                dir = reflect(dir, e.Ng);
+                continue;
+            }
+            e.N = -e.N;   // outwards
             e.Ng = -e.Ng;
             e.front = true;
             h = e;
             return true;
         }
         pos += dir * t;
-        float3 T = exp(-sigmaT * t);
-        float pdf = dot(sigmaT * T, 1.0 / 3.0);
-        thr *= sigmaS * T / max(pdf, 1e-8);
         dir = UniformSphere(Rnd2(rng));
-        if (i > 8) {
-            float p = saturate(max(thr.x, max(thr.y, thr.z)));
-            if (Rnd(rng) > p) return false;
-            thr /= max(p, 1e-4);
-        }
+        // a long walk (deep in a thick part) stops with the light back where it entered, as a plain diffuse bounce:
+        // nothing is lost, the bricks keep their brightness whatever the SSS
+        if (i > 12 && Rnd(rng) > 0.8) return true;
     }
-    return false;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +652,7 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
     bool glossyLast = false;  // the last bounce took a sharp lobe (varnish, smooth specular): F.envSpecBoost
     uint mask = 0xFF & ~MASK_LIGHT_HIDDEN;
     float horizonK = 0;       // the floor seen near the horizon melts into the plain background (BrickIt, 24/11/2026)
+    uint glassFree = 0;       // glass crossed (or kept inside) without counting as a bounce
     for (uint bounce = 0; bounce <= F.maxBounces; ++bounce) {
         Hit h;
         if (!TraceClosest(o, d, 1e30, mask, h)) {
@@ -710,8 +714,6 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
             g.depth = h.t;
             g.id = h.inst + 1;
         }
-        if (bounce == F.maxBounces) break;
-
         // --- Dielectric (glass / transparent plastic). A transmission under 1 (BrickIt, the trans-clear parts seen as
         // a slightly milky plastic): that share of the samples takes the glass path, the rest a matte diffuse bounce
         // of the base colour (the surface then reads as the HQ shows it: a tinted, translucent plastic).
@@ -739,9 +741,15 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
             d = normalize(L);
             specPrev = true;
             viaGlass = true;
-            mask = 0xFF;
+            if (reflected) mask = 0xFF;
+            // Going through a pane, or staying inside it (total internal reflection), is not a bounce (BrickIt
+            // 24/11/2026: a cab of two panes used the 4 bounces of the path before it reached anything: black glass).
+            // The path goes on as it was: a camera ray still sees the background, the guides become those of what
+            // is behind the glass. A reflection on the outside counts as before.
+            if ((!reflected || !h.front) && glassFree < 32u) { ++glassFree; --bounce; }
             continue;
         }
+        if (bounce == F.maxBounces) break;
 
         // --- Next-event estimation
         gEnvNee = bounce <= 1;

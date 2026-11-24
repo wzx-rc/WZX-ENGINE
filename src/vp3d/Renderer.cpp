@@ -2834,6 +2834,15 @@ void Renderer::render(const Scene& scene, const RenderSettings& rs, const ViewRe
         m_cmd->SetComputeRoot32BitConstants(1, 4, fk, 0);
         m_cmd->Dispatch(gx, gy, 1);
     }
+    // Bloom of the path traced image, as the raster views (BrickIt 24/11/2026: « un impact de lumière plus fort en HQ »:
+    // its highlights bloomed, those of the path tracer did not). PostFX works through TEX_DENOISE_B: an a-trous image
+    // kept there (a converged view) is redone at the next frame.
+    if (rs.bloom > 0 && !rs.ddgi && m_psoPostFx && toBackBuffer) {
+        RenderSettings bs = rs;
+        bs.dof = 0.0f;
+        recordPostFx(scene, bs, gx, gy, false);
+        if (m_denoisedSlot == TEX_DENOISE_B) m_denoisedSlot = 0xFFFFFFFFu;
+    }
     }
     if (useHistory) {
         copyHistory();
