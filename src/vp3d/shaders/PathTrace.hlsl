@@ -712,7 +712,10 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
         }
         if (bounce == F.maxBounces) break;
 
-        // --- Dielectric (glass / transparent plastic)
+        // --- Dielectric (glass / transparent plastic). A transmission under 1 (BrickIt, the trans-clear parts seen as
+        // a slightly milky plastic): that share of the samples takes the glass path, the rest a matte diffuse bounce
+        // of the base colour (the surface then reads as the HQ shows it: a tinted, translucent plastic).
+        if (s.trans > 0.5 && s.trans < 0.999 && Rnd(rng) >= s.trans) { s.trans = 0; s.rough = max(s.rough, 0.7); s.coat = 0; }
         if (s.trans > 0.5) {
             float eta = h.front ? 1.0 / s.ior : s.ior;
             float3 H = s.rough > 0.02 ? SampleGGXHalf(h.N, V, Alpha(s.rough), Rnd2(rng)) : h.N;
