@@ -5,6 +5,7 @@ namespace vp3d {
 void AreaLight::basis(float3& U, float3& V, float3& N) const {
     N = normalize(target - position);
     float3 ref = std::fabs(N.y) > 0.99f ? float3(0, 0, 1) : float3(0, 1, 0);
+    if (dot(up, up) > 1e-8f && std::fabs(dot(normalize(up), N)) < 0.99f) ref = normalize(up);   // (rolled: V follows up)
     U = normalize(cross(ref, N));
     V = cross(N, U);
 }

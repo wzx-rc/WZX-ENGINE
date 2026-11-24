@@ -104,6 +104,7 @@ struct AreaLight {
     float3 position{0, 5, 0};
     float3 target{0, 0, 0};
     float width = 1.0f, height = 1.0f;
+    float3 up{0, 0, 0};   // the direction of the height edge (its roll; 0 = the world up as before)
     float3 color{1, 1, 1};
     float intensity = 10.0f;
     bool visibleToCamera = true;
