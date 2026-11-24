@@ -38,6 +38,7 @@ struct RasterConstants {
     float3 envSun2E; float envSun2Tan;
     float sssScale, giSmooth, gridFadeR; uint32_t gridFadeC;
     float3 bgColor; float bgOn;   // the background seen by the camera, plain (RenderSettings::bgOverride), bgOn 0: the sky gradient             // subsurface of the raster view (Raster.hlsl, 0 = off); probe GI read over the surface
+    float debugView, dvPad0, dvPad1, dvPad2;   // RenderSettings::debugView (WZX Engine Prefab studio)
 };
 
 // float -> IEEE half (the centre of the grid fade packed in one constant)
@@ -783,6 +784,7 @@ void Renderer::recordRaster(const Scene& scene, const RenderSettings& rs, const 
     // The id pass reads a copy without jitter (offset 768); the viewport passes may be jittered: MSAA x16 on a GPU with
     // 8 samples alternates two sub-pixel offsets of its pattern, frame after frame, and the tonemapper averages the last
     // two frames while nothing moves (16 different samples per pixel).
+    rc.debugView = probeCapture ? 0.0f : (float)rs.debugView;
     static_assert(sizeof(RasterConstants) <= 768, "two copies in m_rasterCB (768 + size <= 1536: the frame constants of an extra view)");
     memcpy((uint8_t*)rcb.mapped + 768, &rc, sizeof(rc));
     const bool stillJitter = rs.stillAA && probes && !overlay && !probeCapture && !xv && m_stillN > 0;

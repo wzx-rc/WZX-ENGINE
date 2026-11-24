@@ -8,6 +8,8 @@
 //               r.present();
 #pragma once
 #include "LitPrep.h"
+#include "Dlss.h"
+#include "Oidn.h"
 #include "Scene.h"
 #include "RenderTypes.h"
 #include <d3d12.h>
@@ -32,6 +34,9 @@ public:
     void resize(uint32_t width, uint32_t height);   // swapchain resize; release external refs first
 
     void setScene(const Scene& scene);              // upload geometry and build BLAS
+    // Rewrites the vertices of one mesh of the current scene in place (skinned meshes, raster views): same vertex count
+    // as at setScene. The ray tracing BLAS is not rebuilt (path tracing keeps the old shape).
+    void updateMeshVertices(int mesh, const std::vector<Vertex>& vertices);
     // Path trace one frame into the viewport rectangle of the current back buffer.
     // Leaves the back buffer in RENDER_TARGET state (an overlay is expected to transition it to PRESENT).
     // With toBackBuffer = false the image is only rendered offscreen (e.g. thumbnails) and the call waits.
@@ -77,6 +82,24 @@ public:
     float giSpacing() const { return m_giSpacing; }
     const RCStats& rcStats() const { return m_rcStats; }   // Radiance Cascades of the last GI frame
     bool converged(const RenderSettings& rs) const { return m_sampleIndex >= (uint32_t)rs.maxSamples; }
+    // Open Image Denoise (RenderSettings::oidn): the DLL is there (the option can be offered); the device and its state
+    // once started (first denoise); the samples per pixel of the image on screen (0 = none: a-trous or raw)
+    static bool oidnAvailable();
+    bool oidnFailed() const { return m_oidn.failed(); }
+    const std::string& oidnDevice() const { return m_oidn.deviceName(); }
+    const std::string& oidnStatus() const { return m_oidn.status(); }
+    float oidnMs() const { return m_oidn.lastMs(); }
+    int oidnRuns() const { return m_oidn.runs(); }
+    uint32_t oidnSamples() const { return m_oidnShown ? m_oidnLast : 0u; }
+    // DLSS Ray Reconstruction (RenderSettings::dlss): built with the SDK and nvngx_dlssd.dll next to the editor; its
+    // state once started; the last frame was a DLSS frame (moving view) and its input size
+    static bool dlssAvailable();
+    bool dlssFailed() const { return m_dlss.failed(); }
+    const std::string& dlssStatus() const { return m_dlss.status(); }
+    bool dlssActive() const { return m_dlssLastFrame; }
+    uint32_t dlssInputW() const { return m_dlssInW; }
+    uint32_t dlssInputH() const { return m_dlssInH; }
+    uint32_t dlssFrames() const { return m_dlssFrame; }
 
     // Reads back the last tonemapped viewport image (RGBA8).
     bool readViewport(std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h);
@@ -264,6 +287,8 @@ private:
     // scene of the raster bevel (t0..t3 space2 of the raster pass: TLAS, vertices, indices, instances)
     static constexpr uint32_t kBevelSrvSlot = kDepthSrvSlot + 1;
     static constexpr uint32_t kViewHeapBase = kBevelSrvSlot + 4, kViewHeapStride = kTexCount + 1;
+    static constexpr uint32_t kMaxViewsHeap = 20;   // (= kMaxViews, declared below)
+    static constexpr uint32_t kDlssHeapBase = kViewHeapBase + kMaxViewsHeap * kViewHeapStride;   // DLSS guides u23..u27
     static constexpr uint32_t kProbeFace = 16;   // texels per cube face of a probe capture
     std::vector<ComPtr<ID3D12Resource>> m_materialTex;
     ComPtr<ID3D12PipelineState> m_psoSSAO, m_psoSSAOMS, m_psoSSAOBlur;   // ambient occlusion of the raster viewport (optional)
@@ -291,6 +316,30 @@ private:
     uint32_t m_frameIndex = 0;
     uint32_t m_sampleIndex = 0;
     uint32_t m_denoisedSlot = 0xFFFFFFFF;
+    // Open Image Denoise: device and buffers, the fade start (float4 per pixel), the samples of the last denoise of
+    // this accumulation, whether its image is the one shown (in TEX_DENOISE_A), frames since it arrived
+    Oidn m_oidn;
+    Buffer m_oidnFrom;
+    ComPtr<ID3D12PipelineState> m_psoOidn;
+    uint32_t m_oidnLast = 0;
+    bool m_oidnShown = false;
+    int m_oidnFade = 0;
+    bool oidnDue(uint32_t samples, const RenderSettings& rs) const;
+    bool runOidn(UINT gx, UINT gy, uint32_t w, uint32_t h);   // pack, wait, denoise, reopen the command list
+    // DLSS Ray Reconstruction: NGX, its guide images (diffuse albedo, specular albedo, normal + roughness, depth,
+    // motion; UAVs u23..u27 at kDlssHeapBase, full viewport size, used at the input size), the frame constants of its
+    // input size, the view state: moving (since m_dlssMoveT), the DLSS image kept until OIDN's first one (handoff)
+    Dlss m_dlss;
+    ComPtr<ID3D12Resource> m_dlssTex[5];
+    ComPtr<ID3D12Resource> m_lumSq;   // adaptive sampling: sum of the squared luminance per pixel (u28, kDlssHeapBase + 5)
+    uint32_t m_dlssTexW = 0, m_dlssTexH = 0;
+    Buffer m_dlssConstants;
+    ComPtr<ID3D12PipelineState> m_psoDlssPack;
+    bool m_dlssMoving = false, m_dlssHandoff = false, m_dlssHistory = false, m_dlssLastFrame = false;
+    double m_dlssMoveT = 0.0, m_dlssPrevT = 0.0;
+    uint32_t m_dlssFrame = 0, m_dlssInW = 0, m_dlssInH = 0, m_dlssXfSig = 0;
+    bool renderDlss(const Scene& scene, const RenderSettings& rs, const ViewRect& vp, const gpu::FrameConstants& fc);
+    void bindCompute();                                     // root signature and the tables after a reopened list
 
     ComPtr<ID3D12QueryHeap> m_queryHeap;
     Buffer m_queryReadback;

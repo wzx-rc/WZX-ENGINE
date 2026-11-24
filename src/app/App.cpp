@@ -1,5 +1,7 @@
 #include "App.h"
+#include "AiControl.h"
 #include "GameHost.h"
+#include "CurveEditor.h"
 #include "backends/imgui_impl_win32.h"
 #include "vp3d/shaders/Shared.h"
 #include "atelier/material_ui.h"
@@ -142,6 +144,25 @@ bool App::init(HINSTANCE inst, const Options& opt) {
     }
     if (!opt.openPath.empty()) loadSceneFile(opt.openPath);
     if (!opt.hdri.empty()) setHdri(opt.hdri);
+    if (opt.denoiser >= 0) {   // --denoiser 0 off, 1 a-trous, 2 Open Image Denoise (progressive path tracing)
+        m_rs.denoise = opt.denoiser != 0;
+        m_rs.oidn = opt.denoiser == 2;
+    }
+    // automated capture of the progressive view: the image of --spp samples is the final one (OIDN denoises it), shown
+    // at once (no fade)
+    if (!opt.shotPath.empty() && opt.shotSeq == 0 && !m_rs.raster && !m_rs.ddgi) {
+        m_rs.maxSamples = std::max(1, opt.shotSpp);
+        m_rs.oidnBlendFrames = 0;
+        m_rs.dlss = false;   // (the still image: no DLSS frames at the start unless --dlss asks for them)
+    }
+    if (opt.adaptive >= 0) m_rs.adaptive = opt.adaptive != 0;
+    if (opt.adaptThreshold > 0) m_rs.adaptThreshold = opt.adaptThreshold;
+    if (opt.sppMap) m_rs.sppMap = true;
+    if (opt.shotGpuMs > 0) m_rs.maxSamples = 1 << 20;   // equal GPU time captures: no samples cap
+    if (opt.dlss >= 0) {   // --dlss 0 a-trous while moving, 1 DLSS Ray Reconstruction (optimal input), 2 DLSS at full size (DLAA)
+        m_rs.dlss = opt.dlss != 0;
+        m_rs.dlssInput = opt.dlss == 2 ? 1 : 0;
+    }
     if (opt.camDist > 0) m_scene.camera.distance *= opt.camDist;   // test: camera closer (< 1) or further
     if (opt.camPitch > -100) m_scene.camera.pitch = radians(opt.camPitch);
     if (opt.select >= 0 && opt.select < (int)m_scene.objects.size()) m_selected = opt.select;
@@ -157,6 +178,8 @@ bool App::init(HINSTANCE inst, const Options& opt) {
     if (opt.cam == "render" && renderCamera() >= 0) lookThroughRenderCam();
     m_game = new GameHost(*this);   // node graph, Play, builds, command API
     m_game->init();
+    m_curves = new CurveEditor(*this);   // Create > Curve, point editing
+    m_curves->testReport = opt.curveTest;
     if (m_pendingVillage.type == Json::Array) {   // the scene opened from the command line has a village
         m_game->loadVillage(m_pendingVillage);
         m_pendingVillage = Json();
@@ -180,6 +203,8 @@ int App::run() {
         frame();
     }
     m_renderer.waitIdle();
+    delete m_curves;
+    m_curves = nullptr;
     delete m_game;
     m_game = nullptr;
     atelier::material::Shutdown();
@@ -275,6 +300,7 @@ bool App::saveBakedProbesFile(const std::wstring& path) {
 // has been still for half a second; a finished bake is saved. Bake now (button) forces it.
 void App::updateBake() {
     if (!m_rs.raster || !m_rs.bakedProbes) { m_bakeNow = false; return; }
+    if (m_pf.active) return;   // the renderer holds the Prefab studio scene
     const uint64_t now = GetTickCount64();
     const uint32_t sig = m_renderer.bakeSignature(m_scene);
     if (m_renderer.baking()) return;
@@ -311,8 +337,10 @@ void App::setRenderMode(int mode) {
     m_rs.rcSplit = mode == 4;
     m_rs.rcScreen = false;
     m_rs.rcHysteresis = 0.0f;
-    // progressive: exact, no denoiser by default (the option is in the Render tab); GI: off by default (it blurs shadows)
-    m_rs.denoise = false;
+    // progressive: Open Image Denoise by default (the a-trous filter while the view moves, and alone when OIDN is not
+    // installed); GI: off by default (it blurs shadows)
+    m_rs.denoise = mode == 2;
+    m_rs.oidn = true;
     m_quality = mode == 2 ? 1 : 0;
     applyQuality();
     markDirty();
@@ -485,6 +513,7 @@ void App::frame() {
     m_lastTick = now;
     updateBake();
 
+    if (m_curves) m_curves->beginFrame();   // --curve-test sequence
     if (m_pendingAction) runPendingAction();
     if (m_pendingScene >= 0) {
         int s = m_pendingScene;
@@ -498,7 +527,8 @@ void App::frame() {
     if (m_panes[m_activePane].cam == VCAM_OBJECT) loadActiveCamera();
     // game layer first: it owns the keys and the graph overlay (drawn after the editor, below)
     bool gameKeys = m_game && m_game->beginFrame();
-    if (!gameKeys && m_workspace == 0) handleShortcuts();   // Graph / Material Studio have their own shortcuts
+    if (!gameKeys && m_workspace == 0 && !(m_curves && m_curves->keys())) handleShortcuts();   // Graph / Material Studio have their own shortcuts; the curve tools use some keys first
+    if (!gameKeys && m_workspace == 3) prefabShortcuts();
     if (!m_game || !m_game->playerMode()) {
         drawEditor();
         drawSaveChangesPopup();
@@ -582,7 +612,15 @@ void App::frame() {
         m_rs.editorGridAxis = std::max(std::max(m_rs.editorGrid, m_scene.gridScale) * 2.5f, (m_scene.camera.ortho ? m_scene.camera.orthoHeight : m_scene.camera.distance) * 0.45f);
     }
     m_viewportRendered = false;
-    if (m_workspace == 2 && m_matHost.want) {
+    if (m_workspace != 3 && m_pf.active) {   // leaving the Prefab studio: the renderer gets the main scene back
+        m_pf.active = false;
+        m_renderer.setScene(m_scene);
+        markDirty();
+    }
+    if (m_workspace == 3) {
+        renderPrefab();
+        m_viewportRendered = true;
+    } else if (m_workspace == 2 && m_matHost.want) {
         m_matHost.want = false;
         renderMaterialPreview();
         m_viewportRendered = true;
@@ -625,7 +663,10 @@ void App::frame() {
             m_swayBase = m_scene.camera.yaw;
             if (!m_scene.objects.empty()) m_animBase = m_scene.objects[0].position.y;
         }
-        if (m_opt.sway > 0) m_scene.camera.yaw = m_swayBase + m_opt.sway * std::sin(t);
+        if (m_opt.sway > 0 && (m_opt.swayStop <= 0 || m_frameCounter <= m_opt.swayStop)) {   // (--sway-stop N: still from frame N)
+            m_scene.camera.yaw = m_swayBase + m_opt.sway * std::sin(t);
+            if (!m_rs.raster && !m_rs.ddgi) markDirty();   // progressive: a moving camera restarts the accumulation, as in use
+        }
         if (m_opt.anim && !m_scene.objects.empty()) {
             m_scene.objects[0].position.y = m_animBase + 3.0f * (0.5f - 0.5f * std::cos(t));
             markDirty();
@@ -695,7 +736,11 @@ void App::frame() {
         m_renderer.present(true);
         return;
     }
-    if (!m_opt.shotPath.empty() && (moving ? m_frameCounter >= m_opt.shotSpp : ((int)m_renderer.sampleCount() >= m_opt.shotSpp || !m_viewportRendered)) && m_frameCounter > (m_opt.gizmoDemo.empty() && m_opt.openMenu.empty() ? 6 : 12)) {   // (a menu opened at frame 10: captured after)
+    // --shot-gpu-ms: equal GPU time captures (adaptive sampling tests), the GPU time of the accumulation summed
+    if (m_opt.shotGpuMs > 0 && m_renderer.sampleCount() > 0 && m_frameCounter > 6) m_shotGpuAcc += m_renderer.gpuFrameMs();
+    const bool shotReady = m_opt.shotGpuMs > 0 ? m_shotGpuAcc >= m_opt.shotGpuMs
+                                               : ((int)m_renderer.sampleCount() >= m_opt.shotSpp || !m_viewportRendered);
+    if (!m_opt.shotPath.empty() && (moving ? m_frameCounter >= m_opt.shotSpp : shotReady) && m_frameCounter > (m_opt.gizmoDemo.empty() && m_opt.openMenu.empty() ? 6 : 12)) {   // (a menu opened at frame 10: captured after)
         std::vector<uint8_t> img;
         uint32_t w, h;
         bool ok = m_opt.shotViewport ? m_renderer.readViewport(img, w, h) : m_renderer.readBackBuffer(img, w, h);
@@ -708,6 +753,11 @@ void App::frame() {
                     rst.splitProbes[3], rst.splitProbes[4], rst.splitProbes[5], rst.splitCapacity[0], rst.splitCapacity[1],
                     rst.splitCapacity[2], rst.splitCapacity[3], rst.splitCapacity[4], rst.splitCapacity[5]);
             if (!m_renderer.srcProfile.empty()) fprintf(tf, "passes_ms=%s\n", m_renderer.srcProfile.c_str());
+            if (m_renderer.oidnRuns() > 0 || m_renderer.oidnFailed())   // Open Image Denoise of the progressive view
+                fprintf(tf, "oidn_device=%s oidn_ms=%.1f oidn_runs=%d oidn_spp=%u status=%s\n", m_renderer.oidnDevice().c_str(),
+                        m_renderer.oidnMs(), m_renderer.oidnRuns(), m_renderer.oidnSamples(), m_renderer.oidnStatus().c_str());
+            fprintf(tf, "spp=%u gpu_total_ms=%.0f dlss=%d dlss_input=%ux%u dlss_status=%s\n", m_renderer.sampleCount(), m_shotGpuAcc,
+                    m_renderer.dlssActive() ? 1 : 0, m_renderer.dlssInputW(), m_renderer.dlssInputH(), m_renderer.dlssStatus().c_str());
             fclose(tf);
         }
         if (const char* dump = getenv("VP3D_DUMP_CAPTURE")) {   // debug: the probe cube captures of the last frame
@@ -749,6 +799,12 @@ bool App::project(const float3& p, float2& s) const {
 }
 
 void App::aabbOf(const Object& o, const float3& pos, const float4& rot, float3& mn, float3& mx) const {
+    if (o.curve.valid() && m_curves) {   // curve: its world box moved to pos
+        m_curves->worldBounds(o, mn, mx);
+        mn = mn - o.position + pos;
+        mx = mx - o.position + pos;
+        return;
+    }
     if (o.mesh < 0 || o.mesh >= (int)m_scene.meshes.size()) { mn = mx = pos; return; }   // group node: its pivot
     float3 a, b;
     m_scene.meshes[o.mesh].bounds(a, b);
@@ -780,6 +836,8 @@ void App::setPivotKeepEye(const float3& p) {
 void App::frameSelection() {
     float3 mn(1e30f), mx(-1e30f);
     auto addObj = [&](const Object& o) {
+        float3 ca, cb;
+        if (o.curve.valid() && m_curves && m_curves->worldBounds(o, ca, cb)) { mn = minv(mn, ca); mx = maxv(mx, cb); return; }
         if (o.mesh < 0 || o.mesh >= (int)m_scene.meshes.size()) {   // group node: its children
             std::vector<NodeRef> d;
             nodeDescendants(o.id, d);
@@ -1213,6 +1271,7 @@ void App::generateThumbnails() {
 }
 
 void App::saveScreenshot(bool window) {
+    m_lastShot.clear();
     std::vector<uint8_t> img;
     uint32_t w, h;
     bool ok = window ? m_renderer.readBackBuffer(img, w, h) : m_renderer.readViewport(img, w, h);
@@ -1225,7 +1284,10 @@ void App::saveScreenshot(bool window) {
     wchar_t name[128];
     swprintf(name, 128, L"\\viewport_%04d%02d%02d_%02d%02d%02d_%uspp.png", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
              lt.tm_hour, lt.tm_min, lt.tm_sec, m_renderer.sampleCount());
-    if (savePng(dir + name, img, w, h)) status(L"Capture saved: captures" + std::wstring(name), 1);
+    if (savePng(dir + name, img, w, h)) {
+        m_lastShot = dir + name;
+        status(L"Capture saved: captures" + std::wstring(name), 1);
+    }
 }
 
 } // namespace app
@@ -1236,6 +1298,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     app::Options opt;
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; i < argc; ++i)   // MCP bridge of an AI app (AiControl.cpp): no window, stdin / stdout to the running editor
+        if (std::wstring(argv[i]) == L"--mcp") return app::runMcpBridge();
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         auto next = [&]() -> std::wstring { return i + 1 < argc ? std::wstring(argv[++i]) : std::wstring(); };
@@ -1261,16 +1325,40 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         else if (a == L"--shot") opt.shotPath = next();
         else if (a == L"--shot-viewport") { opt.shotPath = next(); opt.shotViewport = true; }
         else if (a == L"--spp") opt.shotSpp = _wtoi(next().c_str());
+        else if (a == L"--denoiser") opt.denoiser = _wtoi(next().c_str());
+        else if (a == L"--dlss") opt.dlss = _wtoi(next().c_str());
+        else if (a == L"--adaptive") opt.adaptive = _wtoi(next().c_str());
+        else if (a == L"--adapt-threshold") opt.adaptThreshold = (float)_wtof(next().c_str());
+        else if (a == L"--spp-map") opt.sppMap = _wtoi(next().c_str()) != 0;
+        else if (a == L"--shot-gpu-ms") opt.shotGpuMs = (float)_wtof(next().c_str());
         else if (a == L"--view") opt.view = _wtoi(next().c_str());
         else if (a == L"--select") opt.select = _wtoi(next().c_str());
+        else if (a == L"--curve-test") opt.curveTest = next();
         else if (a == L"--tool") opt.tool = _wtoi(next().c_str());
         else if (a == L"--quality") opt.quality = _wtoi(next().c_str());
         else if (a == L"--light") opt.light = _wtoi(next().c_str());
         else if (a == L"--settings") opt.openSettings = true;
-        else if (a == L"--theme") { std::wstring t = next(); opt.theme = _wcsicmp(t.c_str(), L"ambre") == 0 ? "Ambre" : _wcsicmp(t.c_str(), L"corail") == 0 ? "Corail" : "Atelier"; }
+        else if (a == L"--theme") { std::wstring t = next(); opt.theme = _wcsicmp(t.c_str(), L"ambre") == 0 ? "Ambre" : _wcsicmp(t.c_str(), L"corail") == 0 ? "Corail" : (_wcsicmp(t.c_str(), L"spartan") == 0 || _wcsicmp(t.c_str(), L"halo") == 0) ? "Spartan" : "Atelier"; }
         else if (a == L"--sizes") swscanf_s(next().c_str(), L"%f,%f,%f", &opt.sizes.x, &opt.sizes.y, &opt.sizes.z);
         else if (a == L"--main-color") swscanf_s(next().c_str(), L"%f,%f,%f", &opt.mainColor.x, &opt.mainColor.y, &opt.mainColor.z);
-        else if (a == L"--workspace") { std::wstring w = next(); opt.workspace = w == L"graph" ? 1 : (w == L"material" ? 2 : 0); }
+        else if (a == L"--workspace") { std::wstring w = next(); opt.workspace = w == L"graph" ? 1 : (w == L"material" ? 2 : (w == L"prefab" ? 3 : 0)); }
+        else if (a == L"--prefab-view") opt.prefabView = _wtoi(next().c_str());
+        else if (a == L"--prefab-select") opt.prefabSelect = _wtoi(next().c_str());
+        else if (a == L"--prefab-tab") opt.prefabTab = _wtoi(next().c_str());
+        else if (a == L"--prefab-clip") opt.prefabClip = _wtoi(next().c_str());
+        else if (a == L"--prefab-time") opt.prefabTime = (float)_wtof(next().c_str());
+        else if (a == L"--prefab-open") opt.prefabOpen = next();
+        else if (a == L"--prefab-bottom") opt.prefabBottom = _wtoi(next().c_str());
+        else if (a == L"--prefab-save") opt.prefabSave = next();
+        else if (a == L"--prefab-uv") opt.prefabUv = next();
+        else if (a == L"--prefab-rig") opt.prefabRig = _wtoi(next().c_str());
+        else if (a == L"--prefab-joint") opt.prefabJoint = _wtoi(next().c_str());
+        else if (a == L"--prefab-fbx") opt.prefabRigFbx = next();
+        else if (a == L"--prefab-dq") opt.prefabDq = true;
+        else if (a == L"--prefab-export-gltf") opt.prefabExportGltf = next();
+        else if (a == L"--prefab-clip-name") opt.prefabClipName = next();
+        else if (a == L"--prefab-place") opt.prefabPlace = true;
+        else if (a == L"--prefab-light") opt.prefabLight = _wtoi(next().c_str());
         else if (a == L"--ddgi") opt.ddgi = _wtoi(next().c_str()) != 0;
         else if (a == L"--probes") opt.probes = _wtoi(next().c_str());
         else if (a == L"--ddgi-raster") opt.ddgiRaster = _wtoi(next().c_str()) != 0;
@@ -1295,6 +1383,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         else if (a == L"--show-probes") opt.showProbes = _wtoi(next().c_str()) != 0;
         else if (a == L"--baked") opt.baked = _wtoi(next().c_str()) != 0;
         else if (a == L"--sway") opt.sway = (float)_wtof(next().c_str());
+        else if (a == L"--sway-stop") opt.swayStop = _wtoi(next().c_str());
         else if (a == L"--anim") opt.anim = _wtoi(next().c_str()) != 0;
         else if (a == L"--stat") opt.statPath = next();
         else if (a == L"--stat-from") opt.statFrom = _wtoi(next().c_str());

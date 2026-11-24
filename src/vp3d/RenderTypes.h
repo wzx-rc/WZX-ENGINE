@@ -31,6 +31,26 @@ struct RenderSettings {
     float denoiseStrength = 1.0f;
     int denoisePasses = 3;          // a-trous passes (steps 1, 2, 4, ...): more = smoother, blurrier
     float denoiseEdgeLuma = 0.5f;   // luminance edge sensitivity: lower = the filter stops at shadow edges
+    // Progressive path tracing, denoise on: Intel Open Image Denoise on the accumulated image while the view is still
+    // (at 2, 4, 8, 16, 32 samples per pixel, then every oidnInterval, and on the final image), the a-trous filter
+    // while it moves. Faded in over oidnBlendFrames frames (0 = at once). Needs OpenImageDenoise.dll (oidnAvailable).
+    bool oidn = true;
+    int oidnInterval = 64;
+    int oidnBlendFrames = 10;
+    // ... and while the view moves (denoise on): NVIDIA DLSS Ray Reconstruction instead of the a-trous filter (RTX GPUs,
+    // the editor built with the DLSS SDK): one sample per pixel at DLSS's input size (dlssInput 0 = its optimal size,
+    // 1 = the full size, DLAA), upscaled and denoised. Once the view is still for dlssHold seconds, the full-size
+    // accumulation starts and OIDN takes over from the last DLSS image (faded).
+    bool dlss = true;
+    int dlssInput = 0;
+    float dlssHold = 0.2f;
+    // Progressive path tracing, adaptive sampling: once a pixel has adaptMinSpp samples, it gets no more while its
+    // estimated error (standard error of its mean over the square root of its luminance, worst of its 3 x 3
+    // neighbours) is under adaptThreshold; maxSamples still caps the others. sppMap: heat map of the samples per pixel.
+    bool adaptive = false;
+    float adaptThreshold = 0.01f;
+    int adaptMinSpp = 32;
+    bool sppMap = false;
     bool bevel = true;
     bool rasterBevel = false;       // the bevel in the raster view too (inline ray queries: builds the TLAS in raster)
     // Raster view closer to the path tracer (BrickIt HQ; builds the TLAS): every area light shadowed by rays, the
@@ -114,6 +134,9 @@ struct RenderSettings {
     bool bakedProbes = false;
     // Raster modes (Lit, Metal iOS): 0 shaded, 1 wireframe only, 2 wireframe over the shaded view (override).
     int wireframe = 0;
+    // Raster debug views (Prefab studio): 0 lit, 1 albedo, 2 world normals, 3 UV checker, 4 clay (lighting only),
+    // 5 part colours. Use the Standard tonemapper (3) and exposure 1 so the debug colours are shown as they are.
+    int debugView = 0;
     // Raster: object id pass (normal + id per pixel, used by the editor's id outline). Off: the target is only cleared
     // (the selection coverage still gives the outline), one geometry pass less.
     bool idPass = true;

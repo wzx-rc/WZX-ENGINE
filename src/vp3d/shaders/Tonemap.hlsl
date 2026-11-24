@@ -32,6 +32,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             color = clamp(color + F.sharpen * (color - (a + b + c + d) * 0.25), lo, hi);
         }
         if (T.auxSlot != 0) color = 0.5 * (color + gTex[T.auxSlot - 1][p].rgb);   // the other sub-pixel offset
+    } else if (T.denoisedSlot != 0xFFFFFFFFu && (T.denoisedSlot & 0x80000000u)) {
+        color = gTex[T.denoisedSlot & 0xFu][p].rgb;   // Open Image Denoise: the radiance itself (OidnPack.hlsl)
     } else if (T.denoisedSlot != 0xFFFFFFFFu) {
         float3 den = gTex[T.denoisedSlot][p].rgb * max(alb.rgb, 0.01);
         float keepRaw = saturate((spp - 64.0) / 768.0);
@@ -55,6 +57,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     else if (T.tonemapper == 3) mapped = saturate(color);
     else mapped = ACESFitted(color);
     float3 c = ToSRGB(mapped);
+    if (!T.raster && (F.flags & FRAME_FLAG_SPP_MAP)) {   // samples per pixel (adaptive sampling): blue few ... red as many as the frame
+        float t = saturate(acc.w / max((float)min(F.sampleIndex, F.maxSamplesPx), 1.0));
+        float3 heat = saturate(float3(1.5 - abs(4.0 * t - 3.0), 1.5 - abs(4.0 * t - 2.0), 1.5 - abs(4.0 * t - 1.0)));
+        c = lerp(heat, c, 0.25);   // a little of the image, to recognise the scene
+    }
 
     // Selection (selStyle 1): a soft blue glow hugging the silhouette on both sides (a neon edge, no hard line), its
     // light flowing slowly along the contour (sawtooth around the selection centre, selAge = seconds since the
