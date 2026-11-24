@@ -84,6 +84,10 @@ struct RenderSettings {
     float dof = 0.0f;     // raster views: depth of field (0 = off, 1 = a blur of 24 px at twice the focus distance)
     float bloom = 0.0f;   // the glow of the bright parts (0 = off); raster views, and the path tracer at half strength
     float glare = 0.0f;   // a wide, soft glow of the highlights over the bloom (0 = off)
+    // The scene is given and rendered in ACEScg primaries (AP1; the colours of its materials and lights converted by the
+    // application): the view transform brings the image to sRGB primaries first. Saturated colours out of the sRGB
+    // gamut (a deep yellow, an orange) then keep their saturation, as in a renderer working in ACEScg.
+    bool wideGamut = false;
     // Path tracing, glass: > 0, the colour of a glass comes from the distance travelled inside it (Beer-Lambert): the
     // base colour is what this thickness (scene units) lets through, a thin pane is paler, a thick part deeper.
     // 0: the base colour once, where the light enters (whatever the thickness).

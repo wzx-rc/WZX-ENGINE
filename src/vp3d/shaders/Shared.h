@@ -15,6 +15,8 @@ struct uint4 { uint x, y, z, w; };
 // Material flags
 #define MAT_FLAG_GRID      1u   // procedural ground grid
 #define MAT_FLAG_THIN      2u   // thin-walled transmission (no refraction offset)
+#define MAT_FLAG_FRESNEL   16u  // path tracing: the specular of a dielectric with the exact Fresnel of its F0 (IOR 1.5 for specular 0.5), not Schlick's (25 % lower around 50 degrees)
+#define MAT_FLAG_ROUGH_MAP 8u   // the roughness mask is the roughness itself (its value x roughTexStrength, triplanar), not prints added to it
 #define MAT_FLAG_VCOLOR    4u   // prints: a vertex uv with y = 1 carries a colour (x = sRGB 0xRRGGBB) over the base colour
 
 #define MAX_TEXTURES       16u  // material textures bound to the raster and path tracing passes

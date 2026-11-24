@@ -2562,7 +2562,7 @@ void Renderer::render(const Scene& scene, const RenderSettings& rs, const ViewRe
         m_cmd->SetPipelineState(m_psoTonemap.Get());
         m_cmd->SetComputeRootDescriptorTable(23, selCovTable());
         const bool blend = m_msaaTemporal && m_taaValid && sig == m_taaSig;
-        uint32_t rc[4] = {TEX_DENOISE_A, 1u, (uint32_t)rs.tonemapper, blend ? (uint32_t)TEX_DENOISE_B + 1u : 0u};
+        uint32_t rc[4] = {TEX_DENOISE_A, 1u, (uint32_t)rs.tonemapper | (rs.wideGamut ? 0x100u : 0u), blend ? (uint32_t)TEX_DENOISE_B + 1u : 0u};
         m_cmd->SetComputeRoot32BitConstants(1, 4, rc, 0);
         m_cmd->Dispatch(gx, gy, 1);
         if (m_msaaTemporal) {   // this frame becomes the history of the next one
@@ -2668,7 +2668,7 @@ void Renderer::render(const Scene& scene, const RenderSettings& rs, const ViewRe
         }
         m_cmd->SetPipelineState(m_psoTonemap.Get());
         m_cmd->SetComputeRootDescriptorTable(23, selCovTable());
-        uint32_t rc[4] = {TEX_DENOISE_A, 1u, (uint32_t)rs.tonemapper, 0};
+        uint32_t rc[4] = {TEX_DENOISE_A, 1u, (uint32_t)rs.tonemapper | (rs.wideGamut ? 0x100u : 0u), 0};
         m_cmd->SetComputeRoot32BitConstants(1, 4, rc, 0);
         m_cmd->Dispatch(gx, gy, 1);
         if (m_giKeepRaster) {   // GI mode, raster while moving: this image is kept for the fade to the traced one
@@ -2826,7 +2826,7 @@ void Renderer::render(const Scene& scene, const RenderSettings& rs, const ViewRe
     m_cmd->SetPipelineState(m_psoTonemap.Get());
     m_cmd->SetComputeRootDescriptorTable(23, selCovTable());
     const uint32_t tonemapSlot = shownSlot != 0xFFFFFFFFu ? (0x80000000u | shownSlot) : (rs.denoise ? denoisedSlot : 0xFFFFFFFFu);
-    uint32_t tc[4] = {tonemapSlot, 0, (uint32_t)rs.tonemapper, overlay};
+    uint32_t tc[4] = {tonemapSlot, 0, (uint32_t)rs.tonemapper | (rs.wideGamut ? 0x100u : 0u), overlay};
     m_cmd->SetComputeRoot32BitConstants(1, 4, tc, 0);
     m_cmd->Dispatch(gx, gy, 1);
     if (m_giFadeT < 1.0f) {   // GI mode, raster while moving: from the last raster image to the traced one

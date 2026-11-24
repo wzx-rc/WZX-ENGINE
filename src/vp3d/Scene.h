@@ -27,6 +27,7 @@ struct Material {
     int baseColorTex = -1;         // index in Scene::textures multiplied with baseColor (-1 = none)
     // Roughness mask (fingerprints, smudges): Scene::textures index projected in object space (triplanar, roughTexScale
     // repeats per unit, a random offset per object), its dark areas raise the roughness by up to roughTexStrength.
+    // With MAT_FLAG_ROUGH_MAP (flags): the texture is the roughness itself (its value x roughTexStrength).
     int roughnessTex = -1;
     float roughTexScale = 0.125f;
     float roughTexStrength = 0.0f;

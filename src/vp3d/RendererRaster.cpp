@@ -1305,7 +1305,7 @@ void Renderer::renderView(int slot, const Scene& scene, const Camera& cam, const
     cov.ptr += (UINT64)kTexCount * m_descSize;
     m_cmd->SetComputeRootDescriptorTable(23, cov);
     m_cmd->SetPipelineState(m_psoTonemap.Get());
-    uint32_t tc[4] = {(uint32_t)kTexDenoiseA, 1u, (uint32_t)rs.tonemapper, 0u};
+    uint32_t tc[4] = {(uint32_t)kTexDenoiseA, 1u, (uint32_t)rs.tonemapper | (rs.wideGamut ? 0x100u : 0u), 0u};
     m_cmd->SetComputeRoot32BitConstants(1, 4, tc, 0);
     m_cmd->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
     transition(v.out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);

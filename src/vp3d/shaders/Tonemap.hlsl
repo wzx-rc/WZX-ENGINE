@@ -51,11 +51,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     vc.x *= F.aspect;
     color *= 1.0 - F.vignette * saturate(dot(vc, vc) * 1.4);
 
+    const uint tm = T.tonemapper & 0xFFu;
+    if (T.tonemapper & 0x100u) {   // RenderSettings::wideGamut: the image is in ACEScg primaries (AP1), brought to sRGB primaries
+        color = mul(float3x3(1.70505, -0.62179, -0.08326, -0.13026, 1.14080, -0.01055, -0.02400, -0.12897, 1.15297), color);
+        if (tm != 0) color = max(color, 0.0);   // (ACES takes the colours out of the sRGB gamut as they are: its curve works in AP1)
+    }
     float3 mapped;
-    if (T.tonemapper == 1) mapped = AgX(color, 0);
-    else if (T.tonemapper == 2) mapped = AgX(color, 1);
-    else if (T.tonemapper == 3) mapped = saturate(color);
-    else if (T.tonemapper == 4) mapped = Filmic(color);
+    if (tm == 1) mapped = AgX(color, 0);
+    else if (tm == 2) mapped = AgX(color, 1);
+    else if (tm == 3) mapped = saturate(color);
+    else if (tm == 4) mapped = Filmic(color);
     else mapped = ACESFitted(color);
     float3 c = ToSRGB(mapped);
     if (!T.raster && (F.flags & FRAME_FLAG_SPP_MAP)) {   // samples per pixel (adaptive sampling): blue few ... red as many as the frame

@@ -202,7 +202,9 @@ Surf MakeSurf(GpuMaterial m, Hit h) {
     s.coat = m.coat;
     s.coatRough = m.coatRoughness;
     s.flags = m.flags;
-    if (m.roughTex != NO_TEXTURE) {   // fingerprints
+    if (m.roughTex != NO_TEXTURE && (m.flags & MAT_FLAG_ROUGH_MAP))
+        s.rough = saturate(RoughnessMap(m.roughTex, m.roughTexScale, h.Po, h.No, h.inst) * m.roughTexStrength);
+    else if (m.roughTex != NO_TEXTURE) {   // fingerprints
         float fp = FingerprintMask(m.roughTex, m.roughTexScale, h.Po, h.No, h.inst) * m.roughTexStrength;
         s.rough = saturate(s.rough + fp);
         s.spec *= 1.0 - 0.35 * fp;
@@ -284,12 +286,23 @@ float3 SampleGGXHalf(float3 N, float3 V, float a, float2 u) {
 
 float Alpha(float r) { return max(r * r, 0.0015); }
 float3 SpecF0(Surf s) { return lerp(0.08 * s.spec.xxx, s.base, s.metal); }
+float FresnelDielectric(float cosI, float eta);
+// The Fresnel of the specular lobe at the cosine c: Schlick, or (MAT_FLAG_FRESNEL, dielectrics) the exact one of the
+// index its F0 gives, as a renderer like Arnold computes it (BrickIt 24/11/2026: the reflections of the studio plastic
+// were a quarter under those of the Arnold scene at 50 degrees).
+float3 SpecFresnel(Surf s, float c) {
+    if ((s.flags & MAT_FLAG_FRESNEL) && s.metal <= 0.0) {
+        const float r = sqrt(clamp(0.08 * s.spec, 0.0, 0.98));
+        return FresnelDielectric(saturate(c), (1.0 - r) / (1.0 + r)).xxx;
+    }
+    return SchlickF(SpecF0(s), c);
+}
 float DiffuseWeight(Surf s) { return (1.0 - s.metal) * (1.0 - s.trans); }
 
 float CoatProbability(Surf s) { return s.coat > 0 ? 0.2 * s.coat : 0.0; }
 
 float SpecularProbability(Surf s, float NoV) {
-    float ws = Luminance(SchlickF(SpecF0(s), NoV)) + s.coat * 0.04;
+    float ws = Luminance(SpecFresnel(s, NoV)) + s.coat * 0.04;
     float wd = Luminance(s.base) * DiffuseWeight(s);
     if (wd <= 0.0) return 1.0;
     return clamp(ws / (ws + wd), 0.08, 0.92);
@@ -304,7 +317,7 @@ float3 EvalBSDF(Surf s, float3 N, float3 V, float3 L, out float pdf) {
     float NoH = saturate(dot(N, H)), VoH = saturate(dot(V, H));
     float a = Alpha(s.rough);
     float D = D_GGX(NoH, a);
-    float3 Fr = SchlickF(SpecF0(s), VoH);
+    float3 Fr = SpecFresnel(s, VoH);
     float3 spec = D * G2_Smith(NoL, NoV, a) * Fr / (4.0 * NoL * NoV);
     float3 diff = s.base * DiffuseWeight(s) * (1.0 - s.sss) / PI * (1.0 - Fr);
     float pSpec = SpecularProbability(s, NoV);
@@ -769,7 +782,7 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
         float u = Rnd(rng);
         if (u >= pSpec && s.sss > 0 && Rnd(rng) < s.sss) {
             // Subsurface: enter, random walk, exit.
-            float3 Fv = SchlickF(SpecF0(s), NoV);
+            float3 Fv = SpecFresnel(s, NoV);
             thr *= DiffuseWeight(s) * (1.0 - Fv) / (1.0 - pSpec);
             if (!RandomWalk(h, s, thr, rng)) break;
             Surf exitSurf = s;
