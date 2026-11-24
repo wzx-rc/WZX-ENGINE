@@ -36,7 +36,8 @@ struct RasterConstants {
     float centreValid, rtLights, rtAO; uint32_t gridLine;   // centreValid: t14 holds this frame's pixel-centre depth
     float3 envSun2Dir; float envSun2On;                     // HQ: the light of the HDRI as a second soft light
     float3 envSun2E; float envSun2Tan;
-    float sssScale, giSmooth, gridFadeR; uint32_t gridFadeC;             // subsurface of the raster view (Raster.hlsl, 0 = off); probe GI read over the surface
+    float sssScale, giSmooth, gridFadeR; uint32_t gridFadeC;
+    float3 bgColor; float bgOn;   // the background seen by the camera, plain (RenderSettings::bgOverride), bgOn 0: the sky gradient             // subsurface of the raster view (Raster.hlsl, 0 = off); probe GI read over the surface
 };
 
 // float -> IEEE half (the centre of the grid fade packed in one constant)
@@ -745,6 +746,8 @@ void Renderer::recordRaster(const Scene& scene, const RenderSettings& rs, const 
     rc.envSun2E = envSun2 ? m_envSunE * scene.env.hdriIntensity : float3(0.0f);
     rc.envSun2Tan = std::tan(radians(6.0f));
     rc.sssScale = std::max(0.0f, rs.rasterSSS);
+    rc.bgColor = rs.bgOverride;
+    rc.bgOn = rs.bgOverride.x >= 0 ? 1.0f : 0.0f;
     rc.giSmooth = std::max(0.0f, rs.ddgiSmooth);
     rc.gridFadeR = scene.gridFade.z;   // (the centre as two halves)
     rc.gridFadeC = (uint32_t)halfOf(scene.gridFade.x) | ((uint32_t)halfOf(scene.gridFade.y) << 16);

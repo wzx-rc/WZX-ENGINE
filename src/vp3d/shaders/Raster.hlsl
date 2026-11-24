@@ -26,7 +26,8 @@ struct RasterConstants {
     float centreValid; float rtLights; float rtAO; uint gridLine;
     float3 envSun2Dir; float envSun2On;  // HQ: the light of the HDRI (its brightest area) as a second, ray traced soft light
     float3 envSun2E; float envSun2Tan;   // beside the scene sun (out of the SH and the probes); its cone (tan half angle)
-    float sssScale; float giSmooth, gridFadeR; uint gridFadeC;   // subsurface of the raster view: scale of the material subsurface (0 = off); giSmooth: probe GI read over the surface (radius in probe spacings, 0 = one read)   // centreValid: t14 is this frame's; rtLights: area
+    float sssScale; float giSmooth, gridFadeR; uint gridFadeC;
+    float3 bgColor; float bgOn;          // the background seen by the camera, plain (BrickIt: the colour of the floor, no horizon)   // subsurface of the raster view: scale of the material subsurface (0 = off); giSmooth: probe GI read over the surface (radius in probe spacings, 0 = one read)   // centreValid: t14 is this frame's; rtLights: area
                                          // lights shadowed by rays (TLAS, space2); rtAO: ambient occluded by rays; rtProbes:
                                          // gridLine: Scene::gridLine (RGBA8 colour of the ground grid lines, 0 = default)
 };
@@ -402,6 +403,7 @@ float3 Environment(float3 d) { return R.envMapOn > 0 ? EnvMap(d, 0) : Gradient(d
 float4 PSBackground(BgOut i) : SV_Target {
     // (orthographic camera: every pixel looks the same way)
     float3 d = R.orthoHalfH > 0 ? R.camFwd : normalize(R.camFwd + R.camRight * (i.ndc.x * R.aspect * R.tanHalfFovY) + R.camUp * (i.ndc.y * R.tanHalfFovY));
+    if (R.bgOn > 0) return float4(R.bgColor, 1);
     return float4(R.envMapOn > 0 && R.envVisible > 0 ? EnvMap(d, 0) : Gradient(d), 1);
 }
 
@@ -802,6 +804,10 @@ float4 Shade(VSOut i, bool ghost, float shadowBias, bool capture) {
         color += ambDiffuse + ambGlossy;
     }
     color += emission;
+    if (R.bgOn > 0 && (m.flags & MAT_FLAG_GRID) && R.orthoHalfH <= 0) {   // the floor melts into the background towards the
+        const float3 vd = normalize(i.wpos - R.camPos);                    // horizon: no line between them (BrickIt, 24/11/2026)
+        color = lerp(color, R.bgColor, 1 - smoothstep(0.03, 0.25, abs(vd.y)));
+    }
     float alpha = 1;
     // glass: clear seen face on (the room behind shows, as the path tracer), the reflection takes over at grazing
     // angles; the tinted parts keep their colour through the diffuse tint

@@ -381,7 +381,7 @@ float3 EnvironmentRough(float3 d, float rough) {
 
 // What the camera sees where no object is hit (the HDRI can be hidden from the camera and still light the scene).
 float3 Background(float3 d) {
-    if (!EnvEnabled() && F.bgOverride.x >= 0) return F.bgOverride;   // (BrickIt: a dark stage, the sky lights it only)
+    if (F.bgOverride.x >= 0) return F.bgOverride;   // (BrickIt: the colour of the floor behind, no horizon; the sky lights only)
     if (EnvEnabled() && !(F.flags & FRAME_FLAG_ENV_VISIBLE)) return Gradient(d);
     return Environment(d);
 }
@@ -648,6 +648,7 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
     bool roughSeen = false;   // a rough (diffuse-like) bounce happened: see filterGlossy below
     bool glossyLast = false;  // the last bounce took a sharp lobe (varnish, smooth specular): F.envSpecBoost
     uint mask = 0xFF & ~MASK_LIGHT_HIDDEN;
+    float horizonK = 0;       // the floor seen near the horizon melts into the plain background (BrickIt, 24/11/2026)
     for (uint bounce = 0; bounce <= F.maxBounces; ++bounce) {
         Hit h;
         if (!TraceClosest(o, d, 1e30, mask, h)) {
@@ -676,6 +677,8 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
             break;
         }
 
+        if (bounce == 0 && (gm.flags & MAT_FLAG_GRID) && F.bgOverride.x >= 0 && F.orthoHalfH <= 0)
+            horizonK = 1 - smoothstep(0.03, 0.25, abs(d.y));
         Surf s = MakeSurf(gm, h);
         // Filter glossy: after a rough bounce, mirror-like surfaces are blurred to at least F.filterGlossy. The
         // caustics they would cast (sun seen in the chrome ball from the floor) are spread instead of fireflies.
@@ -791,7 +794,7 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
             thr /= p;
         }
     }
-    return radiance;
+    return lerp(radiance, F.bgOverride, horizonK);
 }
 
 #ifndef VP3D_NO_MAIN   // the DDGI shaders include this file for its helpers
