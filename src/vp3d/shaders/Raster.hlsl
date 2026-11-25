@@ -167,8 +167,10 @@ bool BvRay(float3 P, float3 Ng, float3 N, uint inst, float3 dir, bool inside, fl
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     float3 ng;
     float3 nh = BvSmoothNormal(inst, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), q.CommittedWorldToObject3x4(), ng);
-    if (dot(ng, dir) < 0) { ng = -ng; nh = -nh; }   // outward: the ray from inside leaves along it, the ray from outside meets it
-    if (!inside) nh = -nh;
+    // A ray from inside must leave the part through the face it meets, a ray from outside must enter it (25/11/2026: closer
+    // to an edge than eps, the start of a ray going away from the edge is past the neighbouring face; it met that face
+    // from the wrong side and its reversed normal cancelled the rounding: a flat line along every edge).
+    if ((dot(ng, dir) > 0) != inside) return false;
     if (dot(nh, N) > 0.9 || abs(dot(ng, Ng)) > 0.98) return false;   // the same (curved) surface, or a coplanar triangle
     const float d = max(q.CommittedRayT() - eps, 0.0);
     bool merged = false;

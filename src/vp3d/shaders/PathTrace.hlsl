@@ -16,6 +16,10 @@ struct Hit {
     float2 uv;   // texture coordinates of the hit point
     float3 Po;   // object space position and geometric normal (roughness mask projection)
     float3 No;
+    // > 0: the normal was bent by the bevel (a rounded edge). The rounded surface sees the directions under the plane of
+    // its flat face, past the edge: such a ray starts this far along the bent normal (out of the sharp corner) instead
+    // of being dropped (BrickIt 25/11/2026: a dark line along the bevels, the light lost there).
+    float lift;
 };
 
 struct Surf {
@@ -156,8 +160,10 @@ bool BevelRay(Hit h, float3 dir, bool inside, float eps, float tmax, inout float
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     float3 ng;
     float3 nh = WorldNormal(h.inst, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), q.CommittedWorldToObject3x4(), ng);
-    if (dot(ng, dir) < 0) { ng = -ng; nh = -nh; }   // outward: the ray from inside leaves along it, the ray from outside meets it
-    if (!inside) nh = -nh;
+    // A ray from inside must leave the part through the face it meets, a ray from outside must enter it. Closer to the
+    // edge than eps, the start of a ray going away from the edge is past the neighbouring face: it met that face from
+    // the wrong side and its reversed normal cancelled the rounding (a dark hairline along every bevel, 25/11/2026).
+    if ((dot(ng, dir) > 0) != inside) return false;
     if (dot(nh, h.N) > 0.9 || abs(dot(ng, h.Ng)) > 0.98) return false;   // the same (curved) surface, or a coplanar triangle
     const float d = max(q.CommittedRayT() - eps, 0.0);
     bool merged = false;
@@ -592,7 +598,8 @@ float3 DirectLight(Surf s, Hit h, float3 V, bool lambertOnly, inout uint rng) {
             dist = 1e30;
             Le = EnvMap(L, 0);
         }
-        if (dot(L, h.Ng) <= 0) continue;
+        const bool low = dot(L, h.Ng) <= 0;
+        if (low && (h.lift <= 0 || dot(L, h.N) <= 0)) continue;
         float bpdf;
         float3 f;
         if (lambertOnly) {
@@ -604,7 +611,8 @@ float3 DirectLight(Surf s, Hit h, float3 V, bool lambertOnly, inout uint rng) {
             f = EvalBSDF(s, h.N, V, L, bpdf);
         }
         if (all(f <= 0)) continue;
-        float3 T = k == 0 ? LightVisibility(li, o, L, dist) : ShadowTransmittance(o, L, 1e30);
+        const float3 so = low ? OffsetRay(h.P + h.N * h.lift, h.Ng) : o;
+        float3 T = k == 0 ? LightVisibility(li, so, L, dist) : ShadowTransmittance(so, L, 1e30);
         if (all(T <= 0)) continue;
         sum += f * Le * T / lpdf * PowerHeuristic(lpdf, bpdf);
     }
@@ -737,10 +745,12 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
         }
 
         if ((F.flags & FRAME_FLAG_BEVEL) && s.bevel > 0 && h.front) {
+            const float3 n0 = h.N;
             h.N = BevelNormal(h, s.bevel * F.bevelScale, bounce == 0);
+            if (dot(h.N, n0) < 0.9995) h.lift = s.bevel * F.bevelScale * 1.5;
         }
         float3 V = -d;
-        if (dot(h.N, V) <= 0) h.N = h.Ng;
+        if (dot(h.N, V) <= 0) { h.N = h.Ng; h.lift = 0; }
 
         if (bounce == 0) {
             g.albedo = s.trans > 0.5 ? 1.0.xxx : lerp(s.base, SpecF0(s) + 0.2, s.metal);
@@ -825,7 +835,7 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
             } else {
                 L = CosineHemisphere(h.N, Rnd2(rng));
             }
-            if (dot(L, h.Ng) <= 0) break;
+            if (dot(L, h.Ng) <= 0 && (h.lift <= 0 || dot(L, h.N) <= 0)) break;
             float pdf;
             float3 f = EvalBSDF(s, h.N, V, L, pdf);
             if (pdf <= 0) break;
@@ -833,7 +843,7 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
             prevPdf = pdf;
         }
         specPrev = false;
-        o = OffsetRay(h.P, h.Ng);
+        o = OffsetRay(dot(L, h.Ng) <= 0 ? h.P + h.N * h.lift : h.P, h.Ng);
         d = L;
         mask = 0xFF;
 
