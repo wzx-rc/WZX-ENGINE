@@ -544,8 +544,12 @@ float4 Shade(VSOut i, bool ghost, float shadowBias, bool capture) {
     if (dot(N, V) < 0) N = -N;
 #ifndef VP3D_ATTRIB_SEMANTICS
     if (R.bevelOn > 0 && m.bevelRadius > 0 && !capture && !ghost) {   // rounded edges, as the path tracer
+        // (BrickIt 25/11/2026, Wzx: « il reste une ligne tout du long »: on the pixels of an edge the screen derivatives
+        // span the two faces, their cross product is neither normal: the rays left along a wrong plane and found no
+        // neighbour, the edge kept its flat normal. The derivatives are used only where they agree with the normal.)
         float3 Ng = normalize(cross(ddx(i.wpos), ddy(i.wpos)));
         if (dot(Ng, N) < 0) Ng = -Ng;
+        if (dot(Ng, N) < 0.94) Ng = N;
         const float rad = m.bevelRadius * R.bevelOn;
         const float px = max(length(ddx(i.wpos)), length(ddy(i.wpos)));
         if (rad > 0.5 * px)   // at least half a pixel wide

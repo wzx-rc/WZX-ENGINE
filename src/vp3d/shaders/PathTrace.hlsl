@@ -3,7 +3,7 @@
 // rough dielectrics, random-walk subsurface scattering, Cycles-style bevel
 // normals, thin-lens depth of field, procedural ground grid.
 #include "Common.hlsli"
-#define FP_SAMPLE(t, uv) gTextures[NonUniformResourceIndex(t)].SampleLevel(gLinearWrap, (uv), 0)
+#define FP_SAMPLE(t, uv) gTextures[NonUniformResourceIndex(t)].SampleLevel(gLinearWrap, (uv), 1.0)   // (mip 1: the finest level aliased into a dot pattern seen close)
 #include "Fingerprint.hlsli"
 
 struct Hit {
@@ -137,48 +137,71 @@ float2 ConcentricDisk(float2 u) {
 }
 
 // ---------------------------------------------------------------------------
-// Bevel shader: estimates a rounded-edge normal by probing the same object
-// around the shading point along three axes (similar to Cycles' Bevel node).
-
-float3 BevelNormal(Hit h, float radius, uint samples, inout uint rng) {
-    float3 Ng = h.Ng;
-    float3 T, B;
-    Basis(Ng, T, B);
-    float3 sum = 0;
-    for (uint i = 0; i < samples; ++i) {
-        float u = Rnd(rng);
-        float3 axis, a1, a2;
-        if (u < 0.5) { axis = Ng; a1 = T; a2 = B; }
-        else if (u < 0.75) { axis = T; a1 = B; a2 = Ng; }
-        else { axis = B; a1 = Ng; a2 = T; }
-        float2 dsk = ConcentricDisk(Rnd2(rng)) * radius;
-        float3 o = h.P + a1 * dsk.x + a2 * dsk.y + axis * radius;
-
-        RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-        RayDesc r;
-        r.Origin = o; r.Direction = -axis; r.TMin = 0.0; r.TMax = 2.0 * radius;
-        q.TraceRayInline(gScene, RAY_FLAG_NONE, MASK_OPAQUE | MASK_GLASS, r);
-        while (q.Proceed()) {
-            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && q.CandidateInstanceID() == h.inst)
-                q.CommitNonOpaqueTriangleHit();
-        }
-        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) continue;
-        float3 hp = o - axis * q.CommittedRayT();
-        float d = length(hp - h.P);
-        if (d > radius) continue;
-        float3 ng;
-        float3 nh = WorldNormal(h.inst, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(),
-                                q.CommittedWorldToObject3x4(), ng);
-        if (!h.front) nh = -nh;
-        float pN = 0.5 * abs(dot(Ng, nh)), pT = 0.25 * abs(dot(T, nh)), pB = 0.25 * abs(dot(B, nh));
-        float w = (1.0 - d / radius) / max(pN + pT + pB, 1e-4);
-        sum += nh * w;
+// Bevel shader (BrickIt 25/11/2026, Wzx: « retravaille totalement le round edge qui ne semble quasiment pas fonctionner »).
+// The former one (three random probes around the point, as the Bevel node of Cycles) gave a faint, noisy rounding: most
+// probes missed the neighbouring face. This is the bevel of the raster view (Raster.hlsl, RasterBevel), which Wzx
+// finds right: rays along the surface, from just under it (a convex edge: the ray leaves the part through the next
+// face) and from just over it (a concave edge), find the neighbouring faces within the radius and their distance; the
+// normal turns to the bisector of the two faces as on a fillet (half way at the edge, unchanged at the radius). No
+// noise: the same normal at every sample.
+bool BevelRay(Hit h, float3 dir, bool inside, float eps, float tmax, inout float3 nb[4], inout float db[4], inout uint nbN) {
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    RayDesc r;
+    r.Origin = h.P + h.Ng * (inside ? -eps : eps) - dir * eps; r.Direction = dir; r.TMin = 0.0; r.TMax = tmax + eps;
+    q.TraceRayInline(gScene, RAY_FLAG_NONE, MASK_OPAQUE | MASK_GLASS, r);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && q.CandidateInstanceID() == h.inst)
+            q.CommitNonOpaqueTriangleHit();
     }
-    if (dot(sum, sum) < 1e-12) return h.N;
-    float3 n = normalize(sum);
-    // Keep the original smooth shading contribution for curved surfaces.
-    n = normalize(n + h.N * 0.15);
-    return dot(n, Ng) > 0.05 ? n : h.N;
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
+    float3 ng;
+    float3 nh = WorldNormal(h.inst, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), q.CommittedWorldToObject3x4(), ng);
+    if (dot(ng, dir) < 0) { ng = -ng; nh = -nh; }   // outward: the ray from inside leaves along it, the ray from outside meets it
+    if (!inside) nh = -nh;
+    if (dot(nh, h.N) > 0.9 || abs(dot(ng, h.Ng)) > 0.98) return false;   // the same (curved) surface, or a coplanar triangle
+    const float d = max(q.CommittedRayT() - eps, 0.0);
+    bool merged = false;
+    [unroll] for (uint s = 0; s < 4; ++s) {
+        if (s < nbN && !merged && dot(nb[s], nh) > 0.9) {
+            if (d < db[s]) { db[s] = d; nb[s] = nh; }
+            merged = true;
+        }
+    }
+    if (!merged && nbN < 4) { nb[nbN] = nh; db[nbN] = d; ++nbN; }
+    return true;
+}
+
+// fine: the camera ray (the diagonals too); the bounces: the 8 axis rays
+float3 BevelNormal(Hit h, float radius, bool fine) {
+    float3 T, B;
+    Basis(h.Ng, T, B);
+    const float eps = radius * 0.06;
+    float3 nb[4];
+    float db[4];
+    uint nbN = 0;
+    bool convex = false, concave = false;
+    [unroll] for (uint k = 0; k < 8; ++k) {
+        const float3 dir = (k & 1) ? ((k & 2) ? -B : B) : ((k & 2) ? -T : T);
+        const bool hit = BevelRay(h, dir, k < 4, eps, radius * 1.415, nb, db, nbN);
+        if (k < 4) convex = convex || hit; else concave = concave || hit;
+    }
+    if (!convex && !concave) return h.N;
+    if (fine) {
+        const float3 D1 = (T + B) * 0.70710678, D2 = (T - B) * 0.70710678;
+        [unroll] for (uint k2 = 0; k2 < 8; ++k2) {
+            if (k2 < 4 ? !convex : !concave) continue;
+            const float3 dir = (k2 & 1) ? ((k2 & 2) ? -D2 : D2) : ((k2 & 2) ? -D1 : D1);
+            BevelRay(h, dir, k2 < 4, eps, radius, nb, db, nbN);
+        }
+    }
+    float3 sum = h.N;
+    [unroll] for (uint s3 = 0; s3 < 4; ++s3) {
+        if (s3 >= nbN) break;
+        float t = 1.0 - min(db[s3] / radius, 1.0);
+        sum += nb[s3] * (t * t * (3.0 - 2.0 * t));   // smooth: the bisector at the edge
+    }
+    const float3 n = normalize(sum);
+    return dot(n, h.Ng) > 0.05 ? n : h.N;
 }
 
 // ---------------------------------------------------------------------------
@@ -714,8 +737,7 @@ float3 TracePath(float3 o, float3 d, inout uint rng, inout Guides g) {
         }
 
         if ((F.flags & FRAME_FLAG_BEVEL) && s.bevel > 0 && h.front) {
-            uint ns = bounce == 0 ? (uint)F.bevelSamples : 1u;
-            h.N = BevelNormal(h, s.bevel * F.bevelScale, ns, rng);
+            h.N = BevelNormal(h, s.bevel * F.bevelScale, bounce == 0);
         }
         float3 V = -d;
         if (dot(h.N, V) <= 0) h.N = h.Ng;

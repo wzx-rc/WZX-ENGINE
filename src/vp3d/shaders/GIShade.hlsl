@@ -33,7 +33,7 @@ float3 ShadePixel(float3 o, float3 d, inout uint rng, inout Guides g, float3 ul,
     }
     Surf s = MakeSurf(gMats[gi.materialId], h);
     if ((F.flags & FRAME_FLAG_BEVEL) && s.bevel > 0 && h.front)
-        h.N = BevelNormal(h, s.bevel * F.bevelScale, (uint)F.bevelSamples, rng);
+        h.N = BevelNormal(h, s.bevel * F.bevelScale, true);
     float3 V = -d;
     if (dot(h.N, V) <= 0) h.N = h.Ng;
     g.albedo = s.trans > 0.5 ? 1.0.xxx : lerp(s.base, SpecF0(s) + 0.2, s.metal);
