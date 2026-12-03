@@ -154,7 +154,8 @@ float3 BvSmoothNormal(uint inst, uint prim, float2 bc, float3x4 w2o, out float3 
 // surface within tmax, joins the neighbours (grouped by smooth normal, each with its shortest distance). True when
 // it found one.
 bool BvRay(float3 P, float3 Ng, float3 N, uint inst, float3 dir, bool inside, float eps, float tmax,
-           inout float3 nb[4], inout float db[4], inout uint nbN) {
+           inout float3 nb[4], inout float db[4], inout uint nbN,
+           inout float3 eb[4], inout bool ib[4]) {
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     RayDesc r;
     // (also eps back along the ray: a point closer than eps to the edge still starts inside the part)
@@ -171,16 +172,37 @@ bool BvRay(float3 P, float3 Ng, float3 N, uint inst, float3 dir, bool inside, fl
     // to an edge than eps, the start of a ray going away from the edge is past the neighbouring face; it met that face
     // from the wrong side and its reversed normal cancelled the rounding: a flat line along every edge).
     if ((dot(ng, dir) > 0) != inside) return false;
+    // a face met from inside, under the surface, that does not reach the edge: the surface goes on over it (the walls of
+    // the hollows under a round tile, up against its top: the bevel took them for the edge and drew chords, a polygon
+    // round the rim, Wzx 03/12/2026). Just past the hit, over the surface, a ray down must find nothing of the part.
+    if (inside) {
+        RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> p;
+        RayDesc pr;
+        pr.Origin = r.Origin + dir * (q.CommittedRayT() + eps * 0.5) + Ng * (eps * 2.0); pr.Direction = -Ng; pr.TMin = 0.0; pr.TMax = eps * 3.0;
+        p.TraceRayInline(gBvScene, RAY_FLAG_NONE, MASK_OPAQUE | MASK_GLASS, pr);
+        while (p.Proceed()) {
+            if (p.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && p.CandidateInstanceID() == inst)
+                p.CommitNonOpaqueTriangleHit();
+        }
+        if (p.CommittedStatus() == COMMITTED_TRIANGLE_HIT) return false;
+    }
     if (dot(nh, N) > 0.9 || abs(dot(ng, Ng)) > 0.98) return false;   // the same (curved) surface, or a coplanar triangle
-    const float d = max(q.CommittedRayT() - eps, 0.0);
+    // the distance to the edge across it, not along the ray: the rays go 4 (8) ways, a round edge meets them at every
+    // angle; along the ray the width of the rounding swelled between them and the edge looked a polygon of 8 or 16
+    // sides, HD or not (Wzx 03/12/2026: « le bevel utilise toujours celui de la pièce low »). Across: the distance to
+    // the line where the neighbouring face meets this one
+    const float3 ngt = ng - dot(ng, Ng) * Ng;
+    const float lt = length(ngt);
+    const float d = max(q.CommittedRayT() - eps, 0.0) * (lt > 1e-4 ? abs(dot(dir, ngt)) / lt : 1.0);
+    const float3 e = lt > 1e-4 ? ngt / lt * (dot(dir, ngt) >= 0 ? 1.0 : -1.0) : dir;   // (towards the edge, across it)
     bool merged = false;
     [unroll] for (uint s = 0; s < 4; ++s) {
         if (s < nbN && !merged && dot(nb[s], nh) > 0.9) {
-            if (d < db[s]) { db[s] = d; nb[s] = nh; }
+            if (d < db[s]) { db[s] = d; nb[s] = nh; eb[s] = e; ib[s] = inside; }
             merged = true;
         }
     }
-    if (!merged && nbN < 4) { nb[nbN] = nh; db[nbN] = d; ++nbN; }
+    if (!merged && nbN < 4) { nb[nbN] = nh; db[nbN] = d; eb[nbN] = e; ib[nbN] = inside; ++nbN; }
     return true;
 }
 
@@ -193,13 +215,14 @@ float3 RasterBevel(float3 P, float3 Ng, float3 N, uint inst, float radius, float
     float3 T, B;
     BvBasis(Ng, T, B);
     const float eps = radius * 0.06;
-    float3 nb[4];
+    float3 nb[4], eb[4];
     float db[4];
+    bool ib[4];
     uint nbN = 0;
     bool convex = false, concave = false;
     [unroll] for (uint k = 0; k < 8; ++k) {
         const float3 dir = (k & 1) ? ((k & 2) ? -B : B) : ((k & 2) ? -T : T);
-        const bool hit = BvRay(P, Ng, N, inst, dir, k < 4, eps, radius * 1.415, nb, db, nbN);
+        const bool hit = BvRay(P, Ng, N, inst, dir, k < 4, eps, radius * 1.415, nb, db, nbN, eb, ib);
         if (k < 4) convex = convex || hit; else concave = concave || hit;
     }
     // the diagonals: on the side that found an edge, and only when the bevel is over 3 pixels wide (further away the
@@ -211,8 +234,19 @@ float3 RasterBevel(float3 P, float3 Ng, float3 N, uint inst, float radius, float
         [unroll] for (uint k2 = 0; k2 < 8; ++k2) {
             if (k2 < 4 ? !convex : !concave) continue;
             const float3 dir = (k2 & 1) ? ((k2 & 2) ? -D2 : D2) : ((k2 & 2) ? -D1 : D1);
-            BvRay(P, Ng, N, inst, dir, k2 < 4, eps, radius, nb, db, nbN);
+            BvRay(P, Ng, N, inst, dir, k2 < 4, eps, radius, nb, db, nbN, eb, ib);
         }
+    }
+    // one more ray per neighbouring face, straight across the edge (the way its nearest ray says the edge is): on a round
+    // edge the 8 (16) rays meet it slanted, the nearest facet between two rays was missed and the width of the rounding
+    // waved round the edge, a polygon of 16 sides, HD or not (Wzx 03/12/2026)
+    [unroll] for (uint s4 = 0; s4 < 4; ++s4) {
+        if (s4 >= nbN) break;
+        float3 tn[4], te[4];
+        float td[4];
+        bool ti[4];
+        uint tN = 0;
+        if (BvRay(P, Ng, N, inst, eb[s4], ib[s4], eps, radius * 1.415, tn, td, tN, te, ti) && dot(tn[0], nb[s4]) > 0.9 && td[0] < db[s4]) { db[s4] = td[0]; nb[s4] = tn[0]; }
     }
     float3 sum = N;
     [unroll] for (uint s3 = 0; s3 < 4; ++s3) {
