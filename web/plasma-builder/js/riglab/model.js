@@ -74,7 +74,8 @@ export class OrkModel {
         if (!o.geometry.attributes.normal) o.geometry.computeVertexNormals();   // le GLB n'en stocke pas
         o.castShadow = o.receiveShadow = true;
         o.frustumCulled = false;
-        o.userData.tex = o.material?.name || '';   // body / head : texture peinte de ce morceau
+        // body / head : texture peinte de ce morceau ; aucune si le GLB dit textures: null (mesh sans texture à jour)
+        o.userData.tex = this.info.textures === null ? '' : o.material?.name || '';
       }
     });
     this.skeleton = this.meshes.BODY_low.skeleton;

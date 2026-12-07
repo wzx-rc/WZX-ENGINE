@@ -32,6 +32,7 @@ class MaScene:
         self.nodes = {}
         self.conns = []
         skipped = set()
+        paths, last = {}, {}   # clé de nœud -> chemin complet ; nom court -> dernière clé créée
         cur = None
         buf = []
         with open(path, 'r', encoding='latin1') as f:
@@ -48,8 +49,21 @@ class MaScene:
                         skipped.add(name)
                         cur = None
                         continue
-                    cur = dict(type=typ, name=name, parent=parent.split('|')[-1] if parent else None, attrs=[])
-                    self.nodes[name] = cur
+                    # parent : clé du nœud parent. Maya écrit le chemin complet quand le nom court est ambigu
+                    # (ex. transform HEAD sous un groupe HEAD) : ces nœuds-là sont rangés sous leur chemin complet.
+                    pkey = None
+                    if parent:
+                        if '|' in parent:
+                            full = parent if parent.startswith('|') else None
+                            pkey = next((k for k, pth in paths.items() if (pth == full if full else pth.endswith('|' + parent))), parent.split('|')[-1])
+                        else:
+                            pkey = last.get(parent, parent)
+                    path = (paths.get(pkey, '') if pkey else '') + '|' + name
+                    key = name if name not in self.nodes else path
+                    paths[key] = path
+                    last[name] = key
+                    cur = dict(type=typ, name=key, parent=pkey, attrs=[])
+                    self.nodes[key] = cur
                 elif st.startswith('setAttr ') and cur is not None:
                     cur['attrs'].append(st)
                 elif st.startswith('connectAttr '):
@@ -351,6 +365,7 @@ def world_of(sc, name, over):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('ma'); ap.add_argument('high_dir'); ap.add_argument('glb')
+    ap.add_argument('--no-textures', action='store_true', help="pas de texture peinte dans le Builder (matériau standard), quand les UV/maillages ont changé")
     ap.add_argument('--skin', default=None, help='skinCluster (par défaut : le seul de la scène)')
     a = ap.parse_args()
     t0 = time.time()
@@ -436,6 +451,14 @@ def main():
         for c in sc.children(n):
             if c['type'] == 'mesh' and not any(st.startswith('setAttr ".io" yes') for st in c['attrs']):
                 p_, tv_, uv_, tu_ = decode_mesh(c)
+                if not len(tv_):
+                    # shape vide : sa géométrie vient de l'historique (ex. polyLayoutUV / polyTweakUV sur EYES) ;
+                    # on prend la shape intermédiaire d'origine du même transform (mêmes points, UV d'avant l'historique)
+                    src = next((d for d in sc.children(n, 'mesh') if d is not c and len(decode_mesh(d)[1])), None)
+                    if src is None:
+                        continue
+                    print('  %s : géométrie lue sur %s (historique non évalué)' % (c['name'], src['name']))
+                    p_, tv_, uv_, tu_ = decode_mesh(src)
                 M = world_of(sc, n, over)
                 p_ = (M @ np.c_[p_, np.ones(len(p_))].T).T[:, :3]
                 key = 'EYES' if 'EYE' in n.upper() else 'TEETH' if n.startswith('polySurface') or 'DENT' in n.upper() or 'TEETH' in n.upper() else 'HEAD_low'
@@ -486,7 +509,7 @@ def main():
     for m in meshes: m.pop('_vi')
     extras = dict(units='cm', source=os.path.basename(a.ma), rig='v3', floor=float(min(m['P'][:, 1].min() for m in meshes)),
                   eyeHeight=float(eyes[:, 1].mean()) if eyes is not None else None,
-                  textures=dict(body='BODY', head='HEAD'))
+                  textures=None if a.no_textures else dict(body='BODY', head='HEAD'))
     write_glb(a.glb, joints, parents, bind, meshes, extras)
     print('écrit %s (%.1f Mo, %.1fs)' % (a.glb, os.path.getsize(a.glb) / 1e6, time.time() - t0))
 
