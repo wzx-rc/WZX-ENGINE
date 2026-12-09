@@ -122,9 +122,9 @@ function posed(b) {
 
 // ---------------------------------------------------------------- historique
 const undo = [], redo = [];
-function snapshot() { return { pose: model.getPose(), curl: { ...state.curl } }; }
+function snapshot() { return { pose: model.getPose(), curl: { ...state.curl }, sockets: studio?.getOverrides() }; }
 function pushUndo() { undo.push(snapshot()); if (undo.length > 100) undo.shift(); redo.length = 0; syncHistory(); }
-function restore(s) { model.setPose(s.pose); state.curl = { ...s.curl }; afterChange(); }
+function restore(s) { model.setPose(s.pose); state.curl = { ...s.curl }; if (s.sockets && studio) studio.setOverrides(s.sockets); afterChange(); }
 function syncHistory() { $('undoBtn').disabled = !undo.length; $('redoBtn').disabled = !redo.length; }
 $('undoBtn').addEventListener('click', () => { if (!undo.length) return; redo.push(snapshot()); restore(undo.pop()); syncHistory(); });
 $('redoBtn').addEventListener('click', () => { if (!redo.length) return; undo.push(snapshot()); restore(redo.pop()); syncHistory(); });
@@ -176,8 +176,8 @@ function attachGizmo() {
   gizmo.setMode('rotate'); gizmo.setSpace('local'); gizmo.attach(b);
 }
 gizmo.addEventListener('mouseDown', () => {
-  if (studio?.isSocket(gizmo.object)) return;
   pushUndo();
+  if (studio?.isSocket(gizmo.object)) return;
   state.preset = null;
   pins = $('pinChk').checked ? { footL: model.figurePos(model.bone(CHAINS.footL[2])), footR: model.figurePos(model.bone(CHAINS.footR[2])) } : null;
 });
@@ -528,6 +528,7 @@ try {
     vp, model, toast,
     deselectBone: () => { if (state.sel) select(null); },
     tool: () => state.tool,
+    pushUndo,
     changedMeshes: () => { applyMaterials(); applyMeshes(); },
   });
   applyMaterials();

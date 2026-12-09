@@ -121,6 +121,11 @@ export class OrkModel {
   materialFor(vp, name, tag) {
     const base = vp.material(tag);
     const map = vp.mode === 'paint' ? this.maps?.[this.meshes[name]?.userData.tex] : null;
+    if (vp.mode === 'paint' && !map) {
+      // mode texture sans texture pour ce mesh (ork sans texture à jour) : tout l'ork en lambert gris neutre
+      this._lambert ||= new THREE.MeshLambertMaterial({ color: 0x9a9a9a });
+      return this._lambert;
+    }
     if (!map) return base;
     this._mats ||= new Map();
     const key = base.uuid + ':' + map.uuid;

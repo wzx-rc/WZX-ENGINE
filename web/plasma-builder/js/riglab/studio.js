@@ -20,8 +20,9 @@ const cssAccent = () => getComputedStyle(document.documentElement).getPropertyVa
 export function createStudio(opts) {
   const { vp, model, toast } = opts;
   const gizmo = vp.gizmo;
-  const st = { show: true, sel: null, tab: 'bones' };
-  try { const t = localStorage.getItem('plasmaork.riglab.tab'); if (t) st.tab = t; st.show = localStorage.getItem('plasmaork.riglab.sockets') !== '0'; } catch { /* défaut */ }
+  const st = { show: true, sel: null, tab: 'bones', sym: true };
+  try { const t = localStorage.getItem('plasmaork.riglab.tab'); if (t) st.tab = t; st.show = localStorage.getItem('plasmaork.riglab.sockets') !== '0'; st.sym = localStorage.getItem('plasmaork.riglab.socksym') !== '0'; } catch { /* défaut */ }
+  const undoPoint = () => opts.pushUndo?.();
 
   // ------------------------------------------------------------ sockets
   // à l'appel, l'ork est au repos (calcul des sockets d'origine)
@@ -109,10 +110,26 @@ export function createStudio(opts) {
     o[id] = { local: localOf(loc.get(id)).toArray().map(x => +x.toFixed(6)), date: Date.now() };
     saveSocketOverrides(o);
   }
-  function onGizmo() { if (st.sel) syncFields(); }
+  // ---- symétrie : le socket d'en face (_L <-> _R) suit, miroir x -> -x calculé au repos (vaut dans toutes les poses)
+  const partner = id => { const o = id.replace(/_(L|R)$/, (_, c) => c === 'L' ? '_R' : '_L'); return o !== id && loc.has(o) ? o : null; };
+  const restOf = bone => bone?.isBone ? new THREE.Matrix4().compose(bone.userData.restW, bone.userData.restWQ, new THREE.Vector3(1, 1, 1)) : new THREE.Matrix4();
+  const S = new THREE.Matrix4().makeScale(-1, 1, 1);
+  function mirrorTo(id) {
+    const o = partner(id);
+    if (!o) return null;
+    const a = defs.find(d => d.id === id), b = defs.find(d => d.id === o), g = loc.get(id), h = loc.get(o);
+    const M = S.clone().multiply(restOf(a.bone).multiply(localOf(g))).multiply(S);
+    restOf(b.bone).invert().multiply(M).decompose(h.position, h.quaternion, h.scale);
+    h.scale.set(1, 1, 1);
+    h.updateMatrixWorld(true);
+    return o;
+  }
+  function follow(id) { if (st.sym) mirrorTo(id); }
+  function onGizmo() { if (st.sel) { follow(st.sel); syncFields(); } }
   function onGizmoUp() {
     if (!st.sel) return;
     store(st.sel);
+    if (st.sym && partner(st.sel)) store(partner(st.sel));
     paint(); renderSockets();
     toast(tr(`Socket ${label(st.sel)} enregistré : le Builder l'utilise au prochain chargement`, `Socket ${label(st.sel)} saved: the Builder uses it on next load`));
   }
@@ -140,6 +157,8 @@ export function createStudio(opts) {
     $('sockName').textContent = d.label;
     $('sockCode').textContent = 'SOCKET_' + (d.id.startsWith(d.type) ? d.id : d.type + '_' + d.id);
     $('sockReset').disabled = !o[d.id];
+    $('sockSym').checked = st.sym;
+    $('sockMirror').disabled = !partner(d.id);
     syncFields();
   }
   function syncFields() {
@@ -160,8 +179,11 @@ export function createStudio(opts) {
       g.quaternion.setFromEuler(eu);
     }
     g.updateMatrixWorld(true);
+    follow(st.sel);
   });
-  $('sockXf').addEventListener('change', () => { if (st.sel) { store(st.sel); paint(); renderSockets(); } });
+  $('sockXf').addEventListener('pointerdown', undoPoint);
+  $('sockXf').addEventListener('focusin', undoPoint);
+  $('sockXf').addEventListener('change', () => { if (st.sel) { store(st.sel); if (st.sym && partner(st.sel)) store(partner(st.sel)); paint(); renderSockets(); } });
   $('sockList').addEventListener('click', e => { const b = e.target.closest('[data-sock]'); if (b) selectSocket(b.dataset.sock); });
   $('sockShow').addEventListener('change', e => {
     st.show = e.target.checked;
@@ -169,19 +191,45 @@ export function createStudio(opts) {
     if (!st.show && st.sel) { st.sel = null; gizmo.detach(); }
     paint(); renderSockets();
   });
-  $('sockReset').addEventListener('click', () => { if (!st.sel) return; reset(st.sel); paint(); renderSockets(); attach(); toast(tr('Socket remis à sa place calculée', 'Socket back to its computed place')); });
-  $('sockResetAll').addEventListener('click', () => { for (const id of Object.keys(loadSocketOverrides())) reset(id); paint(); renderSockets(); attach(); toast(tr('Tous les sockets sont remis à leur place calculée', 'All sockets are back to their computed place')); });
+  $('sockReset').addEventListener('click', () => { if (!st.sel) return; undoPoint(); reset(st.sel); if (st.sym && partner(st.sel)) reset(partner(st.sel)); paint(); renderSockets(); attach(); toast(tr('Socket remis à sa place calculée', 'Socket back to its computed place')); });
+  $('sockResetAll').addEventListener('click', () => { undoPoint(); for (const id of Object.keys(loadSocketOverrides())) reset(id); paint(); renderSockets(); attach(); toast(tr('Tous les sockets sont remis à leur place calculée', 'All sockets are back to their computed place')); });
   $('sockSnap').addEventListener('click', () => {
     // redresse le socket : flèche Y alignée sur le haut du monde, avant (Z) de la figurine conservé autant que possible
     const g = st.sel && loc.get(st.sel);
     if (!g) return;
+    undoPoint();
     const parentQ = g.parent.getWorldQuaternion(new THREE.Quaternion());
     const rootQ = model.root.getWorldQuaternion(new THREE.Quaternion());
     const want = rootQ.clone();   // repère de la figurine
     g.quaternion.copy(parentQ.invert().multiply(want));
     g.updateMatrixWorld(true);
-    store(st.sel); paint(); renderSockets();
+    store(st.sel);
+    if (st.sym && mirrorTo(st.sel)) store(partner(st.sel));
+    paint(); renderSockets();
   });
+  $('sockSym').addEventListener('change', e => {
+    st.sym = e.target.checked;
+    try { localStorage.setItem('plasmaork.riglab.socksym', st.sym ? '1' : '0'); } catch { /* ignoré */ }
+  });
+  $('sockMirror').addEventListener('click', () => {
+    if (!st.sel || !partner(st.sel)) return;
+    undoPoint();
+    const o = mirrorTo(st.sel);
+    store(st.sel); store(o); paint(); renderSockets();
+    toast(tr(`${label(st.sel)} copié sur ${label(o)}`, `${label(st.sel)} copied to ${label(o)}`));
+  });
+  // historique (Ctrl+Z du Rig Lab) : tous les réglages de sockets d'un coup
+  function getOverrides() { return JSON.parse(JSON.stringify(loadSocketOverrides())); }
+  function setOverrides(o) {
+    saveSocketOverrides(o);
+    for (const d of defs) {
+      const g = loc.get(d.id);
+      (o[d.id]?.local ? new THREE.Matrix4().fromArray(o[d.id].local) : d.local).decompose(g.position, g.quaternion, g.scale);
+      g.updateMatrixWorld(true);
+    }
+    paint(); renderSockets();
+    if (st.sel && gizmo.object === loc.get(st.sel)) syncFields();
+  }
 
   // ------------------------------------------------------------ meshes
   const loader = new OBJLoader();
@@ -276,7 +324,7 @@ export function createStudio(opts) {
   setTab(st.tab);
   paint();
   return {
-    pickSocket, selectSocket, attach, onGizmo, onGizmoUp,
+    pickSocket, selectSocket, attach, onGizmo, onGizmoUp, getOverrides, setOverrides,
     get sel() { return st.sel; },
     isSocket: o => !!o?.userData?.socketId,
     tipFor: id => label(id),
