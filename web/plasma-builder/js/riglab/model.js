@@ -46,11 +46,14 @@ export function label(name) {
   return T(LABELS[name] || name) + side;
 }
 
-// Peaux (textures peintes, assets/ork/) : GREEN CLASSIC par défaut, BLUE TEK.
+// Peaux (textures peintes) : un dossier par peau, assets/ork/skins/<id>/ (body.jpg, head.jpg, swatch.jpg = portrait du
+// visage pour le choix), fait par tools/ma2glb/skins.py depuis ORK BODY/10_PLASMA_BUILDER/TEXTURES/<dossier>.
 export const SKINS = [
-  { id: 'green', label: 'Green Classic', body: 'body_4k.jpg', head: 'head_4k.jpg' },
-  { id: 'bluetek', label: 'Blue Tek', body: 'body_bluetek_4k.jpg', head: 'head_bluetek_4k.jpg' },
+  { id: 'green', label: 'Green Classic', folder: 'GREEN CLASSIC' },
+  { id: 'bluetek', label: 'Blue Tek', folder: 'BLUE TEK' },
+  { id: 'beige', label: 'Beige Skin', folder: 'BEIGE SKIN' },
 ];
+export const skinFile = (id, f) => `assets/ork/skins/${id}/${f}`;
 
 const _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion(), _v = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
 
@@ -178,10 +181,11 @@ export class OrkModel {
     const loader = new THREE.TextureLoader();
     this._tex ||= new Map();
     const get = f => {
-      if (!this._tex.has(f)) this._tex.set(f, loader.loadAsync('assets/ork/' + f).then(t => { t.colorSpace = THREE.SRGBColorSpace; t.flipY = false; t.anisotropy = 8; return t; }).catch(() => null));
-      return this._tex.get(f);
+      const url = skinFile(set.id, f);
+      if (!this._tex.has(url)) this._tex.set(url, loader.loadAsync(url).then(t => { t.colorSpace = THREE.SRGBColorSpace; t.flipY = false; t.anisotropy = 8; return t; }).catch(() => null));
+      return this._tex.get(url);
     };
-    const [body, head] = await Promise.all([get(set.body), get(set.head)]);
+    const [body, head] = await Promise.all([get('body.jpg'), get('head.jpg')]);
     if (this.skin !== set.id) return this.maps;   // une autre peau a été choisie entre-temps
     this.maps = {};
     if (body) this.maps.body = body;

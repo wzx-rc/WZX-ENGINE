@@ -38,7 +38,7 @@
     'Têtes': 'Heads', 'Armes': 'Weapons', 'Dos': 'Back', 'Épaulières': 'Shoulder pads', 'Torse': 'Chest', 'Ceinture': 'Belt', 'Socles': 'Bases',
     'Tête': 'Head', 'Arme': 'Weapon', 'Épaulière': 'Shoulder pad', 'Socle': 'Base', 'Épaule': 'Shoulder', 'Main': 'Hand', 'Libre': 'Free',
     'Morphologie': 'Body type', 'Morphologie, de Classic à Brute': 'Body type, from Classic to Brute', 'Entre les deux': 'Halfway',
-    'Peau': 'Skin', 'Peau de l\'ork (mode Texture)': 'Ork skin (Texture mode)',
+    'Peau': 'Skin', 'Peau de l\'ork': 'Ork skin',
     'Ork Classic': 'Classic ork', 'Ork Brute': 'Brute ork', 'Morphologie affichée': 'Body type shown',
     'Ork Classic : les sockets réglés ici valent pour Classic': 'Classic ork: sockets adjusted here apply to Classic',
     'Ork Brute : les sockets réglés ici valent pour Brute': 'Brute ork: sockets adjusted here apply to Brute',

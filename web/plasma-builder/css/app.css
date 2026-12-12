@@ -250,8 +250,24 @@ a.icon.small.btnlink:hover { color: var(--accent); }
 .morphends { display: flex; gap: 4px; }
 .morphends button { flex: 1; padding: 3px 6px; font-size: 11.5px; }
 .morphends button[aria-pressed="true"] { border-color: var(--accent); color: var(--text); }
-.orkset .skinrow { grid-template-columns: auto 1fr; align-items: center; }
-.orkset .skinrow select { min-width: 0; }
+.skinset { display: flex; flex-direction: column; gap: 7px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.skinhead { display: flex; justify-content: space-between; color: var(--text2); }
+.skinhead b { color: var(--text); font-weight: 600; }
+.skins { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.skins .skin { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; height: auto; padding: 8px 2px 7px; border: 1px solid var(--line); border-radius: 10px; background: rgba(255, 255, 255, 0.02); color: var(--text2); font-size: 11px; line-height: 1.15; cursor: pointer; transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease; }
+.skins .skin img { width: 48px; height: 48px; border-radius: 50%; object-fit: cover; box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.55), 0 4px 10px rgba(0, 0, 0, 0.45); transition: box-shadow 0.18s ease, transform 0.18s ease; }
+.skins .skin span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skins .skin:hover { transform: translateY(-1px); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.skins .skin:hover img { transform: scale(1.05); }
+.skins .skin[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--text); }
+.skins .skin[aria-pressed="true"] img { box-shadow: 0 0 0 2px var(--accent), 0 0 16px color-mix(in srgb, var(--accent) 50%, transparent); }
+.skinchips { display: inline-flex; align-items: center; gap: 5px; padding: 0 6px; }
+.btngroup .skinchips button { width: 24px; height: 24px; min-width: 0; padding: 0; border: 0; border-radius: 50%; overflow: hidden; background: none; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2); transition: transform 0.15s ease, box-shadow 0.15s ease; }
+.btngroup .skinchips button img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.btngroup .skinchips button:hover { transform: scale(1.12); }
+.btngroup .skinchips button[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--accent); }
+@keyframes skinpop { 0% { transform: scale(1); } 40% { transform: scale(1.14); } 100% { transform: scale(1); } }
+.skins .skin.pop img, .skinchips button.pop { animation: skinpop 0.32s ease; }
 .libempty { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; padding: 14px; border-radius: 6px; border: 1px dashed var(--line2); color: var(--text2); font-size: 12.5px; }
 .libempty a { color: var(--accent); font-weight: 600; }
 .vp .loading { z-index: 5; }

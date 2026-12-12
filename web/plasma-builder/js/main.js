@@ -5,7 +5,7 @@ import { Viewport, Thumbs, RENDER_DEFAULTS } from './viewport.js';
 import { Hold } from './hold.js';
 import { TONEMAPPERS } from './render.js';
 import { TestModel } from './testmodel.js';
-import { OrkModel, SKINS } from './riglab/model.js';
+import { OrkModel, SKINS, skinFile } from './riglab/model.js';
 import { scaleOf } from './riglab/rigdef.js';
 import { PRESETS, buildPreset, loadMyPoses } from './riglab/poses.js';
 import { orkSockets, SOCKET_TYPES, socketLocalAt } from './sockets.js';
@@ -299,6 +299,7 @@ function renderSteps() {
   $('rigBtn').setAttribute('aria-pressed', String(ui.rig));
   $('shading').querySelectorAll('[data-shade]').forEach(b => b.classList.toggle('on', b.dataset.shade === ui.shade));
   $('texBtn').setAttribute('aria-pressed', String(ui.shade === 'paint'));
+  $('skinChips').hidden = ui.shade !== 'paint';
   $('qualitySel').value = ui.quality;
   document.body.dataset.step = ui.step;
   $('scaleSel').value = String(state.scale);
@@ -405,9 +406,30 @@ function renderMorph() {
   $('morphIn').value = t;
   $('morphOut').textContent = t <= 0 ? 'Classic' : t >= 1 ? 'Brute' : Math.round(t * 100) + ' %';
   document.querySelectorAll('[data-morph]').forEach(b => b.setAttribute('aria-pressed', String(+b.dataset.morph === t)));
-  const sel = $('skinSel');
-  if (!sel.options.length) sel.innerHTML = SKINS.map(k => `<option value="${k.id}">${k.label}</option>`).join('');
-  sel.value = state.skin || 'green';
+  renderSkins();
+}
+// Choix de peau : portraits ronds (panneau Ork) et pastilles à côté du bouton Texture (visibles en mode Texture).
+function renderSkins() {
+  const cur = state.skin || 'green';
+  const cards = $('skinSwatches'), chips = $('skinChips');
+  if (!cards.children.length) {
+    cards.innerHTML = SKINS.map(k => `<button type="button" class="skin" data-skin="${k.id}" title="${k.label}"><img alt="" draggable="false" src="${skinFile(k.id, 'swatch.jpg')}"><span data-noi18n>${k.label}</span></button>`).join('');
+    chips.innerHTML = SKINS.map(k => `<button type="button" data-skin="${k.id}" title="${k.label}" aria-label="${k.label}"><img alt="" draggable="false" src="${skinFile(k.id, 'swatch.jpg')}"></button>`).join('');
+  }
+  for (const b of document.querySelectorAll('[data-skin]')) b.setAttribute('aria-pressed', String(b.dataset.skin === cur));
+  chips.hidden = ui.shade !== 'paint';
+  const k = SKINS.find(x => x.id === cur);
+  $('skinName').textContent = k ? k.label : '';
+}
+function setSkin(id) {
+  if (!SKINS.some(k => k.id === id)) return;
+  const changed = id !== (state.skin || 'green');
+  state.skin = id;
+  if (ui.shade !== 'paint') { ui.shade = 'paint'; applyMaterials(); renderSteps(); }
+  applySkin();
+  renderSkins();
+  for (const b of document.querySelectorAll(`[data-skin="${id}"]`)) { b.classList.remove('pop'); void b.offsetWidth; b.classList.add('pop'); }
+  if (changed) commit();
 }
 function renderAssembly() {
   const ids = placedOrder();
@@ -709,11 +731,7 @@ $('morphSet').addEventListener('click', e => {
   if (!b) return;
   state.morph = +b.dataset.morph; applyMorph(); renderMorph(); vp.configurePT(); commit(); renderPrintInfo();
 });
-$('skinSel').addEventListener('change', e => {
-  state.skin = e.target.value;
-  if (ui.shade !== 'paint') { ui.shade = 'paint'; applyMaterials(); renderSteps(); }
-  applySkin(); commit();
-});
+document.addEventListener('click', e => { const b = e.target.closest('[data-skin]'); if (b) setSkin(b.dataset.skin); });
 $('renderSet').addEventListener('input', e => {
   const el = e.target, k = el.dataset.r;
   if (!k) return;
