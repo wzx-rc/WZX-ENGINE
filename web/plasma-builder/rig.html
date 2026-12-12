@@ -77,6 +77,7 @@
           <div class="lpane" id="lpane-sockets" hidden>
             <div class="sock-top"><label class="check"><input type="checkbox" id="sockShow" checked>Afficher les sockets</label><span class="grow"></span><button type="button" id="sockResetAll" class="small-btn">Tout réinitialiser</button></div>
             <p class="hint">Clique la boule d'un socket (ou la liste). W : déplacer, E : tourner. La flèche est l'axe Y : le haut de la brique, le manche d'une arme modélisée debout dans Maya. Le réglage est relatif au joint et sert au Builder.</p>
+            <p class="hint" id="sockMorph" hidden></p>
             <div class="sockedit" id="sockEdit" hidden>
               <div class="cur"><b id="sockName"></b><span class="grow"></span><code id="sockCode"></code></div>
               <div class="sockxf" id="sockXf">
@@ -105,6 +106,10 @@
               <div class="steps" role="group" aria-label="Maillage affiché" id="meshSel">
                 <button type="button" data-mesh="high">High-poly</button>
                 <button type="button" data-mesh="low">Low (rig Maya)</button>
+              </div>
+              <div class="steps" role="group" aria-label="Morphologie affichée" id="morphSel" hidden>
+                <button type="button" data-morph="0" title="Ork Classic : les sockets réglés ici valent pour Classic">Classic</button>
+                <button type="button" data-morph="1" title="Ork Brute : les sockets réglés ici valent pour Brute">Brute</button>
               </div>
               <div class="vp-right">
                 <div class="btngroup">

@@ -263,6 +263,11 @@
           <section class="panel kits" aria-label="Ork">
             <div class="panel-head"><h2>Ork</h2><span class="grow"></span><a class="muted small-link" href="rig.html">Poser dans le Rig Lab</a></div>
             <div class="orkset">
+              <div class="morphset" id="morphSet">
+                <label>Morphologie <output id="morphOut"></output><input type="range" id="morphIn" min="0" max="1" step="0.01" aria-label="Morphologie, de Classic à Brute"></label>
+                <div class="morphends"><button type="button" data-morph="0" title="Ork Classic">Classic</button><button type="button" data-morph="0.5" title="Entre les deux">50 %</button><button type="button" data-morph="1" title="Ork Brute">Brute</button></div>
+                <label class="skinrow">Peau<select id="skinSel" aria-label="Peau de l'ork (mode Texture)"></select></label>
+              </div>
               <label>Main gauche <output id="curlLOut"></output><input type="range" id="curlL" min="0" max="1.6" step="0.05" aria-label="Fermeture de la main gauche"></label>
               <label>Main droite <output id="curlROut"></output><input type="range" id="curlR" min="0" max="1.6" step="0.05" aria-label="Fermeture de la main droite"></label>
               <p class="muted" id="orkInfo"></p>

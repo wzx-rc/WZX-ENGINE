@@ -5,10 +5,10 @@ import { Viewport, Thumbs, RENDER_DEFAULTS } from './viewport.js';
 import { Hold } from './hold.js';
 import { TONEMAPPERS } from './render.js';
 import { TestModel } from './testmodel.js';
-import { OrkModel } from './riglab/model.js';
+import { OrkModel, SKINS } from './riglab/model.js';
 import { scaleOf } from './riglab/rigdef.js';
 import { PRESETS, buildPreset, loadMyPoses } from './riglab/poses.js';
-import { orkSockets, SOCKET_TYPES } from './sockets.js';
+import { orkSockets, SOCKET_TYPES, socketLocalAt } from './sockets.js';
 import { CATEGORIES, catById, Store, brickMeshes, refreshBrickMaterials, mat4, triCount } from './bricks.js';
 import { exportMerged, exportParts, exportJSON } from './io.js';
 import { brickMenu } from './brickmenu.js';
@@ -22,15 +22,16 @@ const $ = id => document.getElementById(id);
 const ICON = d => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const D2R = Math.PI / 180;
-const HEAD_MESHES = ['HEAD_low', 'HEAD_high', 'TEETH', 'EYES'];
-const TAGS = { BODY_high: 'skin', BODY_low: 'skin', HEAD_high: 'skin', HEAD_low: 'skin', TEETH: 'bone', EYES: 'eye' };
+const HEAD_MESHES = ['HEAD_low', 'HEAD_high', 'TEETH', 'TEETH_BRUTE', 'EYES'];
+const TAGS = { BODY_high: 'skin', BODY_low: 'skin', HEAD_high: 'skin', HEAD_low: 'skin', TEETH: 'bone', TEETH_BRUTE: 'bone', EYES: 'eye' };
 
 // ---------- état ----------
 // placed : une brique par socket, { brick, xf } ; xf = décalage manuel par rapport au socket (cm, degrés).
 // Les sockets offerts par une brique posée s'appellent « socketParent>nom ».
 export function defaultXf() { return { p: [0, 0, 0], r: [0, 0, 0], s: 1, m: [false, false, false] }; }
 // fingers : 'curl' = doigts réglés par la fermeture des mains, 'pose' = doigts tournés un par un (mode Pose)
-function freshState() { return { placed: {}, pose: null, poseId: 'garde', curl: { L: 1.1, R: 1.1 }, fingers: 'curl', scale: 32 }; }
+// morph : morphologie de l'ork, 0 = CLASSIC, 1 = BRUTE ; skin : peau peinte (SKINS de model.js)
+function freshState() { return { placed: {}, pose: null, poseId: 'garde', curl: { L: 1.1, R: 1.1 }, fingers: 'curl', scale: 32, morph: 0, skin: 'green' }; }
 let state = freshState();
 const ui = { mode: 'build', cat: 'weapon', sel: null, tool: 'select', step: 'asm', tab: 'T', rig: false, sockets: true, view: 1, shade: 'resin', quality: 'rt', search: '', lod: 'high', test: false, info: '', theme: savedTheme(), drawer: true };
 const STORE = 'plasmaork.builder';
@@ -139,6 +140,7 @@ function rebuild() {
     const lodOk = /_high$/.test(n) ? ui.lod === 'high' : /_low$/.test(n) ? ui.lod === 'low' : true;
     m.visible = lodOk && !(headOff && HEAD_MESHES.includes(n));
   }
+  model.applyTeethSwitch();
   if (ui.sel && !sockets.has(ui.sel)) ui.sel = null;
   setSelected(ui.sel);
   attachGizmo();
@@ -180,6 +182,8 @@ function travel(d) {
   hIndex = i;
   state = JSON.parse(history[i]);
   applyScale();
+  applyMorph();
+  applySkin();
   applyPose();
   rebuild();
   renderAll();
@@ -196,6 +200,23 @@ function applyScale() {
   state.scale = scaleOf(state.scale).mm;
   vp.unitsPerMeter = eyeUnits() / (state.scale / 1000);
   model?.setHeadScale(scaleOf(state.scale).head);
+}
+// Morphologie CLASSIC (0) <-> BRUTE (1) : mesh et os de l'ork (model.setMorph), sockets de l'ork entre leurs
+// réglages CLASSIC et BRUTE du Rig Lab ; les briques posées suivent leur socket.
+function applyMorph() {
+  if (!model) return;
+  model.setMorph(state.morph || 0);
+  for (const s of orkSocketDefs) if (s.localB) socketLocalAt(s, model.morph, s.local);
+  for (const [sid, it] of Object.entries(inst)) {
+    const s = sockets.get(sid);
+    if (s && !s.parent) { it.holder.matrix.copy(s.local); it.holder.matrixWorldNeedsUpdate = true; }
+  }
+  model.root.updateMatrixWorld(true);
+}
+// Peau peinte (GREEN CLASSIC, BLUE TEK…), visible en mode Texture.
+function applySkin() {
+  const id = state.skin || 'green';
+  if (model && model.skin !== id) model.loadTextures(DESKTOP, id).then(applyMaterials);
 }
 function applyPose() {
   if (state.pose) { model.setPose(state.pose); }
@@ -373,9 +394,20 @@ function setRender(patch) {
 function renderOrk() {
   $('lodSel').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.lod === ui.lod)));
   for (const side of ['L', 'R']) { $('curl' + side).value = state.curl[side]; $('curl' + side + 'Out').textContent = Math.round(state.curl[side] / 1.6 * 100) + ' %'; }
+  renderMorph();
   if (!model) return;
   const tris = n => Math.round(model.meshes[n].geometry.index.count / 3 / 1000) + 'k';
   $('orkInfo').textContent = tr(`Ork Boy riggé : ${model.bones.length} joints, low ${tris('BODY_low')} / high ${tris('BODY_high')} triangles.${state.placed.head ? ' Tête d\'origine masquée (brique de tête posée).' : ''}`, `Rigged Ork Boy: ${model.bones.length} joints, low ${tris('BODY_low')} / high ${tris('BODY_high')} triangles.${state.placed.head ? ' Original head hidden (head brick placed).' : ''}`);
+}
+function renderMorph() {
+  const t = +state.morph || 0;
+  $('morphSet').hidden = !!model && !model.morphInfo;
+  $('morphIn').value = t;
+  $('morphOut').textContent = t <= 0 ? 'Classic' : t >= 1 ? 'Brute' : Math.round(t * 100) + ' %';
+  document.querySelectorAll('[data-morph]').forEach(b => b.setAttribute('aria-pressed', String(+b.dataset.morph === t)));
+  const sel = $('skinSel');
+  if (!sel.options.length) sel.innerHTML = SKINS.map(k => `<option value="${k.id}">${k.label}</option>`).join('');
+  sel.value = state.skin || 'green';
 }
 function renderAssembly() {
   const ids = placedOrder();
@@ -584,7 +616,7 @@ function applySquash(id, sq) {
 const projectName = () => ($('projName').value.trim() || 'plasma_ork').replace(/[^\w\-]+/g, '_');
 function orkPrintMeshes() {
   // le high part toujours à l'impression ; la tête d'origine reste si aucune brique ne la remplace
-  return model.bakedMeshes(['BODY_high', ...(state.placed.head ? [] : ['HEAD_high', 'TEETH', 'EYES'])]);
+  return model.bakedMeshes(['BODY_high', ...(state.placed.head ? [] : ['HEAD_high', model.teethName(), 'EYES'])]);
 }
 // Meshes d'une brique seule (sans les briques accrochées dessus), en version high si elle existe.
 function brickPrintMeshes(sid) {
@@ -670,6 +702,18 @@ $('texBtn').addEventListener('click', () => { ui.shade = ui.shade === 'paint' ? 
 $('fullBtn').addEventListener('click', () => { const el = $('vp'); if (document.fullscreenElement) document.exitFullscreen(); else el.requestFullscreen?.(); });
 $('qualitySel').addEventListener('change', e => setQuality(e.target.value));
 $('scaleSel').addEventListener('change', e => { state.scale = +e.target.value; applyScale(); vp.configurePT(); commit(); renderPrintInfo(); });
+$('morphIn').addEventListener('input', e => { state.morph = +e.target.value; applyMorph(); renderMorph(); });
+$('morphIn').addEventListener('change', () => { vp.configurePT(); commit(); renderPrintInfo(); });
+$('morphSet').addEventListener('click', e => {
+  const b = e.target.closest('[data-morph]');
+  if (!b) return;
+  state.morph = +b.dataset.morph; applyMorph(); renderMorph(); vp.configurePT(); commit(); renderPrintInfo();
+});
+$('skinSel').addEventListener('change', e => {
+  state.skin = e.target.value;
+  if (ui.shade !== 'paint') { ui.shade = 'paint'; applyMaterials(); renderSteps(); }
+  applySkin(); commit();
+});
 $('renderSet').addEventListener('input', e => {
   const el = e.target, k = el.dataset.r;
   if (!k) return;
@@ -893,7 +937,8 @@ try {
   model = m;
   model.fit();
   vp.scene.add(model.root);
-  orkSocketDefs = orkSockets(model);   // au repos, avant la pose (et avant l'échelle de la tête)
+  model.setMorph(state.morph || 0);
+  orkSocketDefs = orkSockets(model);   // au repos, avant la pose (et avant l'échelle de la tête) ; CLASSIC et BRUTE
   applyScale();
   skel = new THREE.SkeletonHelper(model.root);
   // couleur d'accent du thème de faction (theme.js), suivie quand on change de faction
@@ -909,7 +954,7 @@ try {
   applyPose();
   rebuild();
   applyMaterials();
-  model.loadTextures(DESKTOP).then(applyMaterials);
+  model.loadTextures(DESKTOP, state.skin || 'green').then(applyMaterials);
   commit();
   renderAll();
   setStep('asm');

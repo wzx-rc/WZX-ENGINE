@@ -505,7 +505,7 @@ function renderBar() {
 // L'aperçu de la brique vit dans l'espace de l'ork : on cache ses maillages, pas l'ork lui-même.
 // en essai, une tête complète cache la tête de l'ork (comme dans le Builder)
 const HEAD_PARTS = /^(HEAD_|EYES|TEETH)/;
-const showOrk = () => { if (!model) return; for (const [n, m] of Object.entries(model.meshes)) m.visible = ui.ork && !/_low$/.test(n) && !(draft?.headInPlace && HEAD_PARTS.test(n)); };
+const showOrk = () => { if (!model) return; for (const [n, m] of Object.entries(model.meshes)) m.visible = ui.ork && !/_low$/.test(n) && !(draft?.headInPlace && HEAD_PARTS.test(n)); model.applyTeethSwitch(); };
 function setShade(s) { ui.shade = s; renderBar(); buildPreview(); }
 $('texBtn').addEventListener('click', () => setShade(ui.shade === 'paint' ? 'resin' : 'paint'));
 $('orkBtn').addEventListener('click', () => { ui.ork = !ui.ork; showOrk(); renderBar(); refresh(true); });

@@ -333,9 +333,11 @@ def write_glb(path, joints, parents, bind, meshes, extras):
         prim = dict(attributes=attrs, indices=ind, material=mats.index(m['mat']))
         mesh = dict(name=m['name'], primitives=[prim])
         if m.get('morphs'):
-            prim['targets'] = [dict(POSITION=add(d.astype(np.float32), 34962, 5126, 'VEC3', True)) for _, d in m['morphs']]
+            prim['targets'] = [dict(POSITION=add(t[1].astype(np.float32), 34962, 5126, 'VEC3', True),
+                                    **({'NORMAL': add(t[2].astype(np.float32), 34962, 5126, 'VEC3')} if len(t) > 2 else {}))
+                               for t in m['morphs']]
             mesh['weights'] = [0.0] * len(m['morphs'])
-            mesh['extras'] = dict(targetNames=[n for n, _ in m['morphs']])
+            mesh['extras'] = dict(targetNames=[t[0] for t in m['morphs']])
         gm.append(mesh)
         nodes.append(dict(name=m['name'], mesh=len(gm) - 1, skin=0, extras=dict(part=m['part'])))
         mesh_nodes.append(len(nodes) - 1)

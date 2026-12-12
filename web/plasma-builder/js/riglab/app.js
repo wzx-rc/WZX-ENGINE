@@ -67,7 +67,7 @@ function patch(mat) {
   mat.needsUpdate = true;
   return mat;
 }
-const TAGS = { BODY_high: 'skin', BODY_low: 'skin', HEAD_high: 'skin', HEAD_low: 'skin', TEETH: 'bone', EYES: 'eye' };
+const TAGS = { BODY_high: 'skin', BODY_low: 'skin', HEAD_high: 'skin', HEAD_low: 'skin', TEETH: 'bone', TEETH_BRUTE: 'bone', EYES: 'eye' };
 function applyMaterials() {
   vp.setMode(state.shade);
   for (const [n, m] of Object.entries(model.meshes)) m.material = patch(model.materialFor(vp, n, TAGS[n] || 'skin'));
@@ -75,7 +75,16 @@ function applyMaterials() {
 function applyMeshes() {
   const high = state.mesh === 'high';
   for (const [n, m] of Object.entries(model.meshes)) m.visible = /_high$/.test(n) ? high : /_low$/.test(n) ? !high : true;
+  model.applyTeethSwitch();
   document.querySelectorAll('#meshSel button').forEach(b => b.setAttribute('aria-pressed', b.dataset.mesh === state.mesh));
+}
+// Morphologie affichée (Classic 0 / Brute 1) : les sockets réglés sont enregistrés pour celle-ci.
+function setMorph(t, quiet = false) {
+  model.setMorph(t);
+  try { localStorage.setItem('plasmaork.riglab.morph', String(t)); } catch { /* ignoré */ }
+  document.querySelectorAll('#morphSel button').forEach(b => b.setAttribute('aria-pressed', String(+b.dataset.morph === t)));
+  studio?.morphChanged();
+  if (!quiet) afterChange();
 }
 
 // ---------------------------------------------------------------- os affichés (rayons X)
@@ -345,6 +354,7 @@ function setTool(t) {
 }
 $('tools').addEventListener('click', e => { const b = e.target.closest('button[data-tool]'); if (b) setTool(b.dataset.tool); });
 $('meshSel').addEventListener('click', e => { const b = e.target.closest('button[data-mesh]'); if (b) { state.mesh = b.dataset.mesh; applyMeshes(); } });
+$('morphSel').addEventListener('click', e => { const b = e.target.closest('button[data-morph]'); if (b) setMorph(+b.dataset.morph); });
 $('shading').addEventListener('click', e => {
   const b = e.target.closest('button[data-shade]');
   if (!b) return;
@@ -472,7 +482,7 @@ function mmPerUnit() {
   return +$('scaleSel').value / eyeUnits;
 }
 async function exportSTL() {
-  const names = state.mesh === 'high' ? ['BODY_high', 'HEAD_high', 'TEETH', 'EYES'] : ['BODY_low', 'HEAD_low', 'TEETH', 'EYES'];
+  const names = state.mesh === 'high' ? ['BODY_high', 'HEAD_high', model.teethName(), 'EYES'] : ['BODY_low', 'HEAD_low', model.teethName(), 'EYES'];
   toast('Export en cours…');
   await new Promise(r => setTimeout(r, 30));
   const name = ($('poseNameInput').value || 'ork_pose').replace(/[^\w-]+/g, '_');
@@ -536,6 +546,12 @@ try {
   // échelle de figurine : tête un peu plus petite en Nob / Boss (comme dans le Builder)
   $('scaleSel').addEventListener('change', () => { model.setHeadScale(scaleOf(+$('scaleSel').value).head); updateBoneViz(); });
   applyMeshes();
+  if (model.morphInfo) {
+    $('morphSel').hidden = false;
+    let t = 0;
+    try { t = +localStorage.getItem('plasmaork.riglab.morph') === 1 ? 1 : 0; } catch { /* défaut */ }
+    setMorph(t, true);
+  }
   buildBoneViz();
   controls = createControls(model, vp);
   try { controls.visible = localStorage.getItem('plasmaork.riglab.ctrls') !== '0'; } catch { controls.visible = true; }

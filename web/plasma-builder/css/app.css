@@ -246,6 +246,12 @@ a.icon.small.btnlink:hover { color: var(--accent); }
 .orkset label { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; color: var(--text2); }
 .orkset input[type=range] { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); }
 .orkset output { color: var(--text); font-variant-numeric: tabular-nums; }
+.morphset { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.morphends { display: flex; gap: 4px; }
+.morphends button { flex: 1; padding: 3px 6px; font-size: 11.5px; }
+.morphends button[aria-pressed="true"] { border-color: var(--accent); color: var(--text); }
+.orkset .skinrow { grid-template-columns: auto 1fr; align-items: center; }
+.orkset .skinrow select { min-width: 0; }
 .libempty { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; padding: 14px; border-radius: 6px; border: 1px dashed var(--line2); color: var(--text2); font-size: 12.5px; }
 .libempty a { color: var(--accent); font-weight: 600; }
 .vp .loading { z-index: 5; }

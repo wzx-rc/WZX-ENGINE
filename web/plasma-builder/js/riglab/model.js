@@ -2,6 +2,8 @@
 // (noms dans rigdef.js), basemesh low skinné, high-poly avec poids transférés, tête / dents / yeux rigides sur head.
 // La pose est une rotation locale par joint, relative au repos (bone.quaternion = repos * offset),
 // plus une translation du bassin.
+// Morphologie CLASSIC <-> BRUTE (GLB de tools/ma2glb/morph2glb.py) : chaque mesh a une cible de morph, les joints ont
+// une position de repos BRUTE (extras.morph.joints) ; setMorph(t) mélange les deux, mesh et os ensemble.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { applySlots } from './meshslots.js';
@@ -43,6 +45,12 @@ export function label(name) {
   const side = g && /L$/.test(g.id) ? ' ' + SIDE.L : g && /R$/.test(g.id) ? ' ' + SIDE.R : '';
   return T(LABELS[name] || name) + side;
 }
+
+// Peaux (textures peintes, assets/ork/) : GREEN CLASSIC par défaut, BLUE TEK.
+export const SKINS = [
+  { id: 'green', label: 'Green Classic', body: 'body_4k.jpg', head: 'head_4k.jpg' },
+  { id: 'bluetek', label: 'Blue Tek', body: 'body_bluetek_4k.jpg', head: 'head_bluetek_4k.jpg' },
+];
 
 const _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion(), _v = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
 
@@ -93,6 +101,15 @@ export class OrkModel {
     this.ordered = [];
     const visit = b => { this.ordered.push(b); for (const c of b.children) if (c.isBone) visit(c); };
     visit(this.hips);
+    // Morphologie : repos CLASSIC (celui du GLB) et BRUTE de chaque joint, échelle monde de repos (matrices de bind).
+    this.morph = 0;
+    this.morphInfo = this.info.morph?.joints ? this.info.morph : null;
+    for (const b of this.bones) {
+      b.userData.restWC = b.userData.restW.clone();
+      const j = this.morphInfo?.joints[b.name];
+      b.userData.restWB = j ? new THREE.Vector3().fromArray(j) : b.userData.restW.clone();
+      b.userData.restWS = b.getWorldScale(new THREE.Vector3());
+    }
     this.computeMirror();
     this.computeCurlAxes();
     // Poids du low par sommet, pour retrouver l'os sous la souris (picking sur le low, rapide).
@@ -102,18 +119,73 @@ export class OrkModel {
 
   bone(name) { return this.bones[this.index.get(name)]; }
 
-  // Textures peintes (assets/ork/, diffuse de Maya) : corps et tête. L'app Windows prend la 8k du corps si elle
-  // est livrée à côté. Chargées après l'ork (le premier affichage n'attend pas).
-  async loadTextures(desktop = false) {
-    const loader = new THREE.TextureLoader();
-    const first = async files => { for (const f of files) { const t = await loader.loadAsync('assets/ork/' + f).catch(() => null); if (t) return t; } return null; };
-    const [body, head] = await Promise.all([first(desktop ? ['body_8k.jpg', 'body_4k.jpg'] : ['body_4k.jpg']), first(['head_4k.jpg'])]);
-    this.maps = {};
-    for (const [k, t] of [['body', body], ['head', head]]) {
-      if (!t) continue;
-      t.colorSpace = THREE.SRGBColorSpace; t.flipY = false; t.anisotropy = 8;
-      this.maps[k] = t;
+  // ---------------------------------------------------------------- morphologie CLASSIC (0) <-> BRUTE (1)
+  // Mesh : influence de la cible BRUTE (TEETH_BRUTE a une cible CLASSIC, influence 1 - t). Os : la position de repos
+  // glisse de CLASSIC à BRUTE (les rotations de repos ne changent pas), la pose (rotations, décalage du bassin) est
+  // gardée ; les matrices inverses de bind suivent, donc au repos le mesh vaut exactement le morph et en pose il
+  // tourne autour des pivots BRUTE.
+  setMorph(t = 0) {
+    t = Math.min(1, Math.max(0, +t || 0));
+    this.morph = t;
+    this.root.traverse(m => {
+      if (!m.isMesh || !m.morphTargetInfluences) return;
+      const d = m.morphTargetDictionary || {};
+      if (d.BRUTE !== undefined) m.morphTargetInfluences[d.BRUTE] = t;
+      if (d.CLASSIC !== undefined) m.morphTargetInfluences[d.CLASSIC] = 1 - t;
+      m.boundingSphere = null; m.boundingBox = null;   // recalculés au besoin (picking)
+    });
+    if (!this.morphInfo) return;
+    const hipsOff = this.hips.position.clone().sub(this.hips.userData.restP);
+    for (const b of this.ordered) {
+      const u = b.userData;
+      u.restW.lerpVectors(u.restWC, u.restWB, t);
+      const p = b.parent;
+      if (p?.isBone) u.restP.copy(u.restW).sub(p.userData.restW).applyQuaternion(_q.copy(p.userData.restWQ).invert()).divide(p.userData.restWS);
+      else u.restP.copy(u.restW);
+      b.position.copy(u.restP);
     }
+    this.hips.position.add(hipsOff);
+    const inv = new Map();
+    for (const b of this.bones) inv.set(b, new THREE.Matrix4().compose(b.userData.restW, b.userData.restWQ, b.userData.restWS).invert());
+    const seen = new Set();
+    this.root.traverse(m => {
+      const sk = m.isSkinnedMesh && m.skeleton;
+      if (!sk || seen.has(sk)) return;
+      seen.add(sk);
+      sk.bones.forEach((b, i) => { const x = inv.get(b); if (x) sk.boneInverses[i].copy(x); });
+    });
+    this.applyTeethSwitch();
+    this.root.updateMatrixWorld(true);
+  }
+
+  // Dents CLASSIC et BRUTE (topologies différentes) : une seule des deux est montrée, on bascule à mi-chemin.
+  applyTeethSwitch() {
+    const T = this.morphInfo?.teeth;
+    const a = T && this.meshes[T.classic], b = T && this.meshes[T.brute];
+    if (!a || !b) return;
+    const on = a.visible || b.visible, brute = this.morph >= (T.switch ?? 0.5);
+    a.visible = on && !brute; b.visible = on && brute;
+  }
+  // Nom du mesh de dents montré (export STL).
+  teethName() { const T = this.morphInfo?.teeth; return T && this.meshes[T.brute] && this.morph >= (T.switch ?? 0.5) ? T.brute : 'TEETH'; }
+
+  // Textures peintes (assets/ork/, une paire corps / tête par peau, SKINS). Chargées après l'ork (le premier
+  // affichage n'attend pas), gardées en mémoire quand on change de peau.
+  async loadTextures(desktop = false, skin = 'green') {
+    const set = SKINS.find(s => s.id === skin) || SKINS[0];
+    this.skin = set.id;
+    if (this.info.textures === null) { this.maps = {}; return this.maps; }
+    const loader = new THREE.TextureLoader();
+    this._tex ||= new Map();
+    const get = f => {
+      if (!this._tex.has(f)) this._tex.set(f, loader.loadAsync('assets/ork/' + f).then(t => { t.colorSpace = THREE.SRGBColorSpace; t.flipY = false; t.anisotropy = 8; return t; }).catch(() => null));
+      return this._tex.get(f);
+    };
+    const [body, head] = await Promise.all([get(set.body), get(set.head)]);
+    if (this.skin !== set.id) return this.maps;   // une autre peau a été choisie entre-temps
+    this.maps = {};
+    if (body) this.maps.body = body;
+    if (head) this.maps.head = head;
     return this.maps;
   }
 
@@ -121,8 +193,8 @@ export class OrkModel {
   materialFor(vp, name, tag) {
     const base = vp.material(tag);
     const map = vp.mode === 'paint' ? this.maps?.[this.meshes[name]?.userData.tex] : null;
-    if (vp.mode === 'paint' && !map) {
-      // mode texture sans texture pour ce mesh (ork sans texture à jour) : tout l'ork en lambert gris neutre
+    if (vp.mode === 'paint' && !map && this.info.textures === null) {
+      // mode texture, ork sans texture à jour (GLB textures: null) : tout l'ork en lambert gris neutre
       this._lambert ||= new THREE.MeshLambertMaterial({ color: 0x9a9a9a });
       return this._lambert;
     }

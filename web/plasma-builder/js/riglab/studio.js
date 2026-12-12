@@ -2,11 +2,13 @@
 // - Sockets : chaque socket est un repère accroché à son joint (flèche Y = le « haut » de la brique, celui du manche
 //   d'une arme modélisée debout dans Maya ; X rouge, Z bleu). Clic pour le choisir, W déplacer, E tourner. Le réglage
 //   est enregistré relatif au joint : il vaut dans toutes les poses, et le Builder l'utilise pour accrocher les briques.
+//   Un réglage par morphologie : celle affichée (Classic -> local, Brute -> localB) ; le slider du Builder passe de
+//   l'un à l'autre.
 // - Meshes : un OBJ glissé sur un slot (corps / tête, low / high, yeux, dents) remplace ce maillage, piloté par le
 //   même rig (poids transférés depuis le maillage d'origine).
 import * as THREE from 'three';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
-import { orkSockets, loadSocketOverrides, saveSocketOverrides, SOCKET_TYPES } from '../sockets.js';
+import { orkSockets, loadSocketOverrides, saveSocketOverrides, socketFrames, SOCKET_TYPES } from '../sockets.js';
 import { SLOTS, slotStore, transferToSlot, setSlotGeometry, slotToOBJ } from './meshslots.js';
 import { saveFile } from '../io.js';
 
@@ -34,12 +36,16 @@ export function createStudio(opts) {
   const accent = new THREE.Color(cssAccent());
   const mat = (color, opacity = 1) => new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity });
   const lineMat = color => new THREE.LineBasicMaterial({ color, depthTest: false, transparent: true });
+  // morphologie éditée : celle affichée (model.morph 0 ou 1)
+  const brute = () => !!model.morphInfo && model.morph >= 0.5;
+  const KEY = () => brute() ? 'localB' : 'local';
+  const frameOf = (d, o = loadSocketOverrides()) => { const f = socketFrames(d.def, d.defB || d.def, o[d.id]); return brute() ? f.localB : f.localC; };
+  const customOf = (d, o = loadSocketOverrides()) => { const f = socketFrames(d.def, d.defB || d.def, o[d.id]); return brute() ? f.customB : f.customC; };
   for (const d of defs) {
     const g = new THREE.Group();
     g.name = 'SOCKET_' + d.id;
     g.userData = { socketId: d.id, helper: true, noExport: true };
-    const m = over[d.id]?.local ? new THREE.Matrix4().fromArray(over[d.id].local) : d.local;
-    m.decompose(g.position, g.quaternion, g.scale);
+    frameOf(d, over).decompose(g.position, g.quaternion, g.scale);
     // flèche Y (le haut de la brique)
     const shaftG = new THREE.CylinderGeometry(L * 0.035, L * 0.035, L, 8); shaftG.translate(0, L / 2, 0);
     const headG = new THREE.ConeGeometry(L * 0.11, L * 0.3, 12); headG.translate(0, L * 1.15, 0);
@@ -62,8 +68,9 @@ export function createStudio(opts) {
   }
   function paint() {
     accent.set(cssAccent());
+    const o = loadSocketOverrides();
     for (const [id, g] of loc) {
-      const on = id === st.sel, custom = !!loadSocketOverrides()[id];
+      const on = id === st.sel, custom = customOf(defs.find(d => d.id === id), o);
       g.visible = st.show;
       g.userData.ball.material.color.set(on ? accent : custom ? 0x7bc67e : 0xffffff);
       g.userData.ball.scale.setScalar(on ? 1.5 : 1);
@@ -107,7 +114,7 @@ export function createStudio(opts) {
   const localOf = g => new THREE.Matrix4().compose(g.position, g.quaternion, g.scale);
   function store(id) {
     const o = loadSocketOverrides();
-    o[id] = { local: localOf(loc.get(id)).toArray().map(x => +x.toFixed(6)), date: Date.now() };
+    o[id] = { ...(o[id] || {}), [KEY()]: localOf(loc.get(id)).toArray().map(x => +x.toFixed(6)), date: Date.now() };
     saveSocketOverrides(o);
   }
   // ---- symétrie : le socket d'en face (_L <-> _R) suit, miroir x -> -x calculé au repos (vaut dans toutes les poses)
@@ -131,32 +138,49 @@ export function createStudio(opts) {
     store(st.sel);
     if (st.sym && partner(st.sel)) store(partner(st.sel));
     paint(); renderSockets();
-    toast(tr(`Socket ${label(st.sel)} enregistré : le Builder l'utilise au prochain chargement`, `Socket ${label(st.sel)} saved: the Builder uses it on next load`));
+    toast(model.morphInfo
+      ? tr(`Socket ${label(st.sel)} enregistré pour l'ork ${sideName()} : le Builder l'utilise au prochain chargement`, `Socket ${label(st.sel)} saved for the ${sideName()} ork: the Builder uses it on next load`)
+      : tr(`Socket ${label(st.sel)} enregistré : le Builder l'utilise au prochain chargement`, `Socket ${label(st.sel)} saved: the Builder uses it on next load`));
   }
   const label = id => defs.find(d => d.id === id)?.label || id;
+  // remet la morphologie affichée à sa place calculée (ou à celle déduite de l'autre morphologie si elle est réglée)
   function reset(id) {
     const o = loadSocketOverrides();
-    delete o[id];
+    if (o[id]) { delete o[id][KEY()]; if (!o[id].local && !o[id].localB) delete o[id]; }
     saveSocketOverrides(o);
     const d = defs.find(x => x.id === id), g = loc.get(id);
-    d.local.decompose(g.position, g.quaternion, g.scale);
+    frameOf(d, o).decompose(g.position, g.quaternion, g.scale);
     g.updateMatrixWorld(true);
   }
+  // morphologie affichée changée (barre du viewport) : les locators prennent le réglage de celle-ci
+  function morphChanged() {
+    const o = loadSocketOverrides();
+    for (const d of defs) {
+      const g = loc.get(d.id);
+      frameOf(d, o).decompose(g.position, g.quaternion, g.scale);
+      g.updateMatrixWorld(true);
+    }
+    paint(); renderSockets();
+    if (st.sel && gizmo.object === loc.get(st.sel)) syncFields();
+  }
+  const sideName = () => brute() ? 'Brute' : 'Classic';
 
   // panneau Sockets
   function renderSockets() {
     if (st.tab !== 'sockets') return;
     const o = loadSocketOverrides();
-    $('sockList').innerHTML = defs.map((d, n) => `<button type="button" class="sockrow${o[d.id] ? ' custom' : ''}" data-sock="${d.id}" aria-pressed="${st.sel === d.id}">
-      <span class="sock-n">${n + 1}</span><span class="sock-txt"><b>${esc(d.label)}</b><small>${esc(SOCKET_TYPES[d.type] || d.type)} · ${d.bone ? esc(d.bone.name) : 'ORK_BOY'}${o[d.id] ? ' · ' + tr('réglé', 'adjusted') : ''}</small></span></button>`).join('');
+    const tag = d => { const f = socketFrames(d.def, d.defB || d.def, o[d.id]); if (!model.morphInfo) return f.custom ? ' · ' + tr('réglé', 'adjusted') : ''; const sides = [f.customC && 'Classic', f.customB && 'Brute'].filter(Boolean); return sides.length ? ' · ' + tr('réglé', 'adjusted') + ' ' + sides.join(' + ') : ''; };
+    $('sockList').innerHTML = defs.map((d, n) => `<button type="button" class="sockrow${customOf(d, o) ? ' custom' : ''}" data-sock="${d.id}" aria-pressed="${st.sel === d.id}">
+      <span class="sock-n">${n + 1}</span><span class="sock-txt"><b>${esc(d.label)}</b><small>${esc(SOCKET_TYPES[d.type] || d.type)} · ${d.bone ? esc(d.bone.name) : 'ORK_BOY'}${tag(d)}</small></span></button>`).join('');
     const d = st.sel && defs.find(x => x.id === st.sel);
     $('sockEdit').hidden = !d;
     $('sockShow').checked = st.show;
-    $('sockResetAll').disabled = !Object.keys(o).length;
+    $('sockResetAll').disabled = !defs.some(x => customOf(x, o));
+    if ($('sockMorph')) { $('sockMorph').hidden = !model.morphInfo; $('sockMorph').textContent = tr(`Réglages enregistrés pour l'ork ${sideName()} (affiché). Change de morphologie dans la barre du viewport.`, `Adjustments are saved for the ${sideName()} ork (shown). Switch body type in the viewport bar.`); }
     if (!d) return;
     $('sockName').textContent = d.label;
     $('sockCode').textContent = 'SOCKET_' + (d.id.startsWith(d.type) ? d.id : d.type + '_' + d.id);
-    $('sockReset').disabled = !o[d.id];
+    $('sockReset').disabled = !customOf(d, o);
     $('sockSym').checked = st.sym;
     $('sockMirror').disabled = !partner(d.id);
     syncFields();
@@ -192,7 +216,7 @@ export function createStudio(opts) {
     paint(); renderSockets();
   });
   $('sockReset').addEventListener('click', () => { if (!st.sel) return; undoPoint(); reset(st.sel); if (st.sym && partner(st.sel)) reset(partner(st.sel)); paint(); renderSockets(); attach(); toast(tr('Socket remis à sa place calculée', 'Socket back to its computed place')); });
-  $('sockResetAll').addEventListener('click', () => { undoPoint(); for (const id of Object.keys(loadSocketOverrides())) reset(id); paint(); renderSockets(); attach(); toast(tr('Tous les sockets sont remis à leur place calculée', 'All sockets are back to their computed place')); });
+  $('sockResetAll').addEventListener('click', () => { undoPoint(); for (const id of Object.keys(loadSocketOverrides())) reset(id); paint(); renderSockets(); attach(); toast(model.morphInfo ? tr(`Tous les sockets de l'ork ${sideName()} sont remis à leur place calculée`, `All ${sideName()} ork sockets are back to their computed place`) : tr('Tous les sockets sont remis à leur place calculée', 'All sockets are back to their computed place')); });
   $('sockSnap').addEventListener('click', () => {
     // redresse le socket : flèche Y alignée sur le haut du monde, avant (Z) de la figurine conservé autant que possible
     const g = st.sel && loc.get(st.sel);
@@ -224,7 +248,7 @@ export function createStudio(opts) {
     saveSocketOverrides(o);
     for (const d of defs) {
       const g = loc.get(d.id);
-      (o[d.id]?.local ? new THREE.Matrix4().fromArray(o[d.id].local) : d.local).decompose(g.position, g.quaternion, g.scale);
+      frameOf(d, o).decompose(g.position, g.quaternion, g.scale);
       g.updateMatrixWorld(true);
     }
     paint(); renderSockets();
@@ -324,7 +348,7 @@ export function createStudio(opts) {
   setTab(st.tab);
   paint();
   return {
-    pickSocket, selectSocket, attach, onGizmo, onGizmoUp, getOverrides, setOverrides,
+    pickSocket, selectSocket, attach, onGizmo, onGizmoUp, getOverrides, setOverrides, morphChanged,
     get sel() { return st.sel; },
     isSocket: o => !!o?.userData?.socketId,
     tipFor: id => label(id),

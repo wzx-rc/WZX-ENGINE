@@ -70,9 +70,55 @@ export function saveSocketOverrides(o) {
   try { localStorage.setItem(SOCKET_OVERRIDES, JSON.stringify(o)); return true; } catch { return false; }
 }
 
-// À appeler avec l'ork au repos. Rend [{ id, label, type, bone, rest (Matrix4, espace ork), local (relatif au joint),
-// def (local calculé, sans réglage), custom (réglé dans le Rig Lab) }].
+// Morphologie CLASSIC <-> BRUTE : un réglage par morphologie ({ local, localB }). Le socket du Builder glisse de l'un à
+// l'autre avec le slider (position linéaire, rotation sphérique). Si une seule morphologie est réglée, l'autre reprend
+// ce réglage décalé comme le socket calculé (même écart CLASSIC -> BRUTE que sans réglage).
+const _dec = m => { const p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3(); m.decompose(p, q, s); return { p, q, s }; };
+function carry(over, from, to) {
+  const o = _dec(over), a = _dec(from), b = _dec(to);
+  return new THREE.Matrix4().compose(o.p.add(b.p).sub(a.p), o.q.multiply(a.q.invert().multiply(b.q)), o.s);
+}
+const _okM = o => Array.isArray(o) && o.length === 16 && o.every(Number.isFinite);
+export function socketLocalAt(s, t, out = new THREE.Matrix4()) {
+  if (!s.localB || t <= 0) return out.copy(s.localC || s.local);
+  if (t >= 1) return out.copy(s.localB);
+  const a = _dec(s.localC), b = _dec(s.localB);
+  return out.compose(a.p.lerp(b.p, t), a.q.slerp(b.q, t), a.s.lerp(b.s, t));
+}
+
+// Rend [{ id, label, type, bone, rest (Matrix4 CLASSIC, espace ork), local (relatif au joint, à la morphologie
+// actuelle), localC / localB (CLASSIC / BRUTE), def / defB (calculés, sans réglage), custom (réglé dans le Rig Lab) }].
+// La pose est remise au repos (l'appelant la réapplique).
 export function orkSockets(model, useOverrides = true) {
+  const t = model.morph || 0;
+  if (!model.morphInfo) return computeSockets(model, useOverrides);
+  model.setMorph(1);
+  const B = computeSockets(model, false);
+  model.setMorph(0);
+  const C = computeSockets(model, false);
+  model.setMorph(t);
+  const over = useOverrides ? loadSocketOverrides() : {};
+  return C.map((c, i) => {
+    const f = socketFrames(c.def, B[i].def, over[c.id]);
+    const boneRest = c.rest.clone().multiply(c.def.clone().invert());   // repère CLASSIC du joint
+    const s = { ...c, def: c.def, defB: B[i].def, ...f, rest: boneRest.multiply(f.localC) };
+    s.local = socketLocalAt(s, t);
+    return s;
+  });
+}
+
+// Repères CLASSIC et BRUTE d'un socket à partir des calculés (defC, defB) et du réglage enregistré (o).
+export function socketFrames(defC, defB, o = {}) {
+  o ||= {};
+  const oc = _okM(o.local) ? new THREE.Matrix4().fromArray(o.local) : null, ob = _okM(o.localB) ? new THREE.Matrix4().fromArray(o.localB) : null;
+  return {
+    localC: oc || (ob ? carry(ob, defB, defC) : defC.clone()),
+    localB: ob || (oc ? carry(oc, defC, defB) : defB.clone()),
+    custom: !!(oc || ob), customC: !!oc, customB: !!ob,
+  };
+}
+
+function computeSockets(model, useOverrides) {
   const grip = gripRotations(model);
   model.setPose(null);
   model.root.updateMatrixWorld(true);

@@ -267,6 +267,9 @@ def build(data_path, ctrl='main_ctrl'):
             if s in D['poles']: return pole_disp(n, D['poles'][s])
             t = constraint_target(n)
             if t: return disp_cached(t)
+            if s.endswith('_ctrl'):   # un contrôleur suit son groupe (il n'est jamais déplacé lui-même)
+                par = cmds.listRelatives(n, p=True, f=True)
+                return disp_cached(par[0]) if par else om.MVector(0, 0, 0)
             p = wpos(n)
             best = min(jpos, key=lambda jp: (jp[1] - p).length())
             if (best[1] - p).length() > 0.05:
