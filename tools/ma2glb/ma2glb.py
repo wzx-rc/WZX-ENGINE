@@ -362,16 +362,10 @@ def world_of(sc, name, over):
     return (world_of(sc, n['parent'], over) if n['parent'] in sc.nodes else np.eye(4)) @ L
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('ma'); ap.add_argument('high_dir'); ap.add_argument('glb')
-    ap.add_argument('--no-textures', action='store_true', help="pas de texture peinte dans le Builder (matériau standard), quand les UV/maillages ont changé")
-    ap.add_argument('--skin', default=None, help='skinCluster (par défaut : le seul de la scène)')
-    a = ap.parse_args()
-    t0 = time.time()
-    sc = MaScene(a.ma)
-    print('lu : %d nœuds, %d connexions (%.1fs)' % (len(sc.nodes), len(sc.conns), time.time() - t0))
-
+def read_rig(sc, skin=None):
+    """Squelette (noms, parents, matrices de bind) et basemesh du corps (P monde, Tv, UV, Tu, poids W) du skinCluster."""
+    class _A: pass
+    a = _A(); a.skin = skin
     # ---- skinCluster : influences, bind, maillage d'origine, poids
     skn = a.skin or next(n for n, d in sc.nodes.items() if d['type'] == 'skinCluster')
     sk = sc.node(skn)
@@ -438,6 +432,22 @@ def main():
                 W[vi, jidx[infl[int(tok[k])]]] += float(tok[k + 1]); k += 2
     Mb = world_of(sc, body_xf, {})
     P = (Mb @ np.c_[P, np.ones(len(P))].T).T[:, :3]
+    return dict(joints=joints, parents=parents, bind=bind, jidx=jidx, nj=nj, head=head, body=(P, Tv, UV, Tu, W), body_xf=body_xf)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('ma'); ap.add_argument('high_dir'); ap.add_argument('glb')
+    ap.add_argument('--no-textures', action='store_true', help="pas de texture peinte dans le Builder (matériau standard), quand les UV/maillages ont changé")
+    ap.add_argument('--skin', default=None, help='skinCluster (par défaut : le seul de la scène)')
+    a = ap.parse_args()
+    t0 = time.time()
+    sc = MaScene(a.ma)
+    print('lu : %d nœuds, %d connexions (%.1fs)' % (len(sc.nodes), len(sc.conns), time.time() - t0))
+
+    R = read_rig(sc, a.skin)
+    joints, parents, bind, jidx, nj, head = R['joints'], R['parents'], R['bind'], R['jidx'], R['nj'], R['head']
+    P, Tv, UV, Tu, W = R['body']
     body_low = (P, Tv, UV, Tu, W)
     print('BODY_low : %d sommets, %d tris' % (len(P), len(Tv)))
 
