@@ -1,0 +1,307 @@
+// Espace EXPORT : toutes les pièces préparées dans le Cutter, posées sur un plateau, et les options d'export STL
+// (un fichier par pièce ou tout combiné, dossier, sous-dossier, décimation, orientation, binaire / ASCII).
+// Dossier : API File System Access (app Windows et Chrome) ; sinon un ZIP téléchargé.
+import * as THREE from 'three';
+import { MeshoptSimplifier } from '../vendor/meshopt_simplifier.module.js';
+import { makeZip, saveFile } from '../io.js';
+import { TAG, clean } from './geom.js';
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const tr = (fr, en) => (window.tr ? window.tr(fr, en) : fr);
+const nf = v => Math.round(v).toLocaleString(window.plasmaLang === 'fr' ? 'fr-FR' : 'en-US');
+const OPT_KEY = 'plasmaork.export.v1';
+const safe = s => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^\w\-]+/g, '_').replace(/^_+|_+$/g, '') || 'piece';
+
+// ------------------------------------------------------------------------------------------------ géométrie d'export
+// Une pièce = ses chunks fusionnés ; décimation meshoptimizer en gardant les faces de coupe et les tenons intacts.
+async function exportGeometry(p, ratio) {
+  let nv = 0, nt = 0;
+  for (const c of p.chunks) { nv += c.pos.length / 3; nt += c.idx.length / 3; }
+  const pos = new Float32Array(nv * 3), idx = new Uint32Array(nt * 3), lock = new Uint8Array(nv);
+  let ov = 0, ot = 0;
+  for (const c of p.chunks) {
+    pos.set(c.pos, ov * 3);
+    for (let t = 0; t < c.idx.length / 3; t++) {
+      for (let k = 0; k < 3; k++) {
+        const v = c.idx[t * 3 + k] + ov;
+        idx[(ot + t) * 3 + k] = v;
+        if (c.tag[t] !== TAG.SURF) lock[v] = 1;
+      }
+    }
+    ov += c.pos.length / 3; ot += c.idx.length / 3;
+  }
+  if (ratio >= 0.999) return { pos, idx };
+  await MeshoptSimplifier.ready;
+  MeshoptSimplifier.useExperimentalFeatures = true;
+  const target = Math.max(12, Math.floor(idx.length / 3 * ratio)) * 3;
+  const [out] = MeshoptSimplifier.simplifyWithAttributes(idx, pos, 3, new Float32Array(nv), 1, [0], lock, target, 0.05, []);
+  // la décimation laisse des paires de faces opposées (membranes) : on les retire, sans boucher de trou
+  const { chunk } = clean({ pos, idx: out, tag: new Uint8Array(out.length / 3) }, { fillHoles: false });
+  return { pos: chunk.pos, idx: chunk.idx };
+}
+
+// STL binaire ou ASCII (positions déjà en mm, Z vers le haut).
+function stl(pos, idx, name, ascii) {
+  const nt = idx.length / 3;
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), n = new THREE.Vector3();
+  if (ascii) {
+    const out = [`solid ${name}`];
+    for (let t = 0; t < nt; t++) {
+      a.fromArray(pos, idx[t * 3] * 3); b.fromArray(pos, idx[t * 3 + 1] * 3); c.fromArray(pos, idx[t * 3 + 2] * 3);
+      n.subVectors(c, b).cross(a.clone().sub(b)).normalize();
+      out.push(` facet normal ${n.x.toExponential(5)} ${n.y.toExponential(5)} ${n.z.toExponential(5)}`, '  outer loop',
+        `   vertex ${a.x.toFixed(5)} ${a.y.toFixed(5)} ${a.z.toFixed(5)}`, `   vertex ${b.x.toFixed(5)} ${b.y.toFixed(5)} ${b.z.toFixed(5)}`, `   vertex ${c.x.toFixed(5)} ${c.y.toFixed(5)} ${c.z.toFixed(5)}`,
+        '  endloop', ' endfacet');
+    }
+    out.push(`endsolid ${name}`);
+    return new TextEncoder().encode(out.join('\n'));
+  }
+  const buf = new ArrayBuffer(84 + nt * 50), dv = new DataView(buf);
+  const head = new TextEncoder().encode(('Plasma Orks Builder ' + name).slice(0, 79));
+  new Uint8Array(buf, 0, 80).set(head);
+  dv.setUint32(80, nt, true);
+  let o = 84;
+  for (let t = 0; t < nt; t++) {
+    a.fromArray(pos, idx[t * 3] * 3); b.fromArray(pos, idx[t * 3 + 1] * 3); c.fromArray(pos, idx[t * 3 + 2] * 3);
+    n.subVectors(c, b).cross(a.clone().sub(b)).normalize();
+    for (const v of [n, a, b, c]) { dv.setFloat32(o, v.x, true); dv.setFloat32(o + 4, v.y, true); dv.setFloat32(o + 8, v.z, true); o += 12; }
+    dv.setUint16(o, 0, true); o += 2;
+  }
+  return new Uint8Array(buf);
+}
+
+export function createExportMode(api) {
+  const { ctx, root, objs, S, pieces, byId, tris, dims, makeGroup, thumbsOf, outlines, renderDash, toggleExclude } = api;
+  const opt = { files: 'each', sub: true, prefix: '', ratio: 1, orient: 'figure', format: 'bin' };
+  try { Object.assign(opt, JSON.parse(localStorage.getItem(OPT_KEY) || '{}')); } catch { /* défaut */ }
+  const keep = () => { try { const { prefix, ...o } = opt; void prefix; localStorage.setItem(OPT_KEY, JSON.stringify(o)); } catch { /* ignoré */ } };
+  let dir = null;                 // dossier choisi (FileSystemDirectoryHandle), pour cette session
+  let active = false, busy = false;
+  const place = new Map();        // piece -> { q, at (position du groupe), size (mm) }
+  const plate = new THREE.Group();
+  plate.userData.helper = true;
+  const footCache = new WeakMap();
+  const canPickDir = typeof window.showDirectoryPicker === 'function';
+
+  const excluded = p => !!S.session.exclude?.has(p.id);
+  const upm = () => S.session.upm;
+  const prefix = () => opt.prefix || ctx.projectName();
+
+  // Orientation d'impression : comme sur la figurine, ou face de coupe posée sur le plateau.
+  function quatOf(p) {
+    if (opt.orient === 'cut' && p.cut?.n) return new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(...p.cut.n).negate(), new THREE.Vector3(0, -1, 0));
+    return new THREE.Quaternion();
+  }
+  // Boîte exacte de la pièce une fois tournée (sommets), gardée en cache par orientation.
+  function footprint(p, q) {
+    const key = q.toArray().map(v => v.toFixed(4)).join();
+    let m = footCache.get(p);
+    if (!m) footCache.set(p, m = new Map());
+    if (m.has(key)) return m.get(key);
+    const b = new THREE.Box3(), v = new THREE.Vector3();
+    for (const c of p.chunks) for (let i = 0; i < c.pos.length; i += 3) b.expandByPoint(v.set(c.pos[i], c.pos[i + 1], c.pos[i + 2]).applyQuaternion(q));
+    m.set(key, b);
+    return b;
+  }
+  // Rangement sur le plateau : rangées, des plus grandes aux plus petites, 4 mm d'écart.
+  function layout() {
+    const list = pieces();
+    const gap = 4 * upm();
+    const items = list.map(p => { const q = quatOf(p), b = footprint(p, q); return { p, q, b, w: b.max.x - b.min.x, d: b.max.z - b.min.z }; });
+    const area = items.reduce((s, it) => s + (it.w + gap) * (it.d + gap), 0);
+    const rowW = Math.max(Math.sqrt(area) * 1.35, ...items.map(it => it.w));
+    items.sort((x, y) => y.d - x.d || y.w - x.w);
+    let x = 0, z = 0, rowD = 0, maxX = 0;
+    for (const it of items) {
+      if (x > 0 && x + it.w > rowW) { x = 0; z += rowD + gap; rowD = 0; }
+      it.x = x; it.z = z;
+      x += it.w + gap; rowD = Math.max(rowD, it.d); maxX = Math.max(maxX, x - gap);
+    }
+    const W = maxX, D = z + rowD;
+    for (const it of items) {
+      const at = new THREE.Vector3(it.x - W / 2 - it.b.min.x, -it.b.min.y, it.z - D / 2 - it.b.min.z);
+      place.set(it.p, { q: it.q, at, size: [it.w, it.b.max.y - it.b.min.y, it.d].map(v => v / upm()) });
+      const g = objs.get(it.p.id);
+      if (g) { g.quaternion.copy(it.q); g.position.copy(at); }
+    }
+    buildPlate(W + gap * 3, D + gap * 3);
+  }
+  function buildPlate(W, D) {
+    plate.clear();
+    const r = Math.min(W, D) * 0.04;
+    const sh = new THREE.Shape();
+    sh.moveTo(-W / 2 + r, -D / 2); sh.lineTo(W / 2 - r, -D / 2); sh.quadraticCurveTo(W / 2, -D / 2, W / 2, -D / 2 + r);
+    sh.lineTo(W / 2, D / 2 - r); sh.quadraticCurveTo(W / 2, D / 2, W / 2 - r, D / 2); sh.lineTo(-W / 2 + r, D / 2);
+    sh.quadraticCurveTo(-W / 2, D / 2, -W / 2, D / 2 - r); sh.lineTo(-W / 2, -D / 2 + r); sh.quadraticCurveTo(-W / 2, -D / 2, -W / 2 + r, -D / 2);
+    const geo = new THREE.ShapeGeometry(sh, 6);
+    geo.rotateX(-Math.PI / 2);
+    const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x2b2e35, roughness: 0.85, metalness: 0.1, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }));
+    m.receiveShadow = true;
+    m.position.y = -0.0005 * S.session.height;
+    m.userData = { helper: true, noExport: true };
+    plate.add(m);
+    // quadrillage tous les 10 mm
+    const step = 10 * upm(), segs = [];
+    for (let x = -Math.floor(W / 2 / step) * step; x <= W / 2; x += step) segs.push(x, 0, -D / 2, x, 0, D / 2);
+    for (let z = -Math.floor(D / 2 / step) * step; z <= D / 2; z += step) segs.push(-W / 2, 0, z, W / 2, 0, z);
+    const lg = new THREE.BufferGeometry();
+    lg.setAttribute('position', new THREE.Float32BufferAttribute(segs, 3));
+    const lines = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: 0x4a4e57, transparent: true, opacity: 0.5 }));
+    lines.position.y = 0.0002 * S.session.height;
+    lines.userData.helper = true;
+    plate.add(lines);
+    plate.userData.size = [W / upm(), D / upm()];
+  }
+
+  // ------------------------------------------------------------------ panneaux
+  function estTris(p) { return Math.round(tris(p) * (opt.ratio >= 0.999 ? 1 : opt.ratio)); }
+  function render() {
+    if (!active || !S.session) return;
+    const list = pieces(), on = list.filter(p => !excluded(p));
+    $('expList').innerHTML = list.map(p => {
+      const pl = place.get(p), sz = pl ? pl.size : dims(p), url = thumbsOf.get(p);
+      return `<li class="${p.id === S.sel ? 'sel' : ''}${excluded(p) ? ' off' : ''}" data-epiece="${p.id}">
+        <label class="echk" title="${tr('Exporter cette pièce', 'Export this piece')}"><input type="checkbox" data-incl="${p.id}" ${excluded(p) ? '' : 'checked'}></label>
+        <span class="ethumb">${url ? `<img src="${url}" alt="">` : ''}</span>
+        <span class="einfo"><b data-noi18n>${esc(p.name)}</b><small>${sz.map(v => v.toFixed(1)).join(' × ')} mm · ${nf(estTris(p))} tris</small><small class="efile" data-noi18n>${esc(fileName(p))}</small></span></li>`;
+    }).join('');
+    const t = on.reduce((s, p) => s + estTris(p), 0);
+    const nFiles = opt.files === 'each' ? on.length : (on.length ? 1 : 0);
+    const bytes = opt.format === 'bin' ? 84 * nFiles + t * 50 : t * 260;
+    $('expSummary').innerHTML = `<b>${nFiles}</b> ${tr(nFiles > 1 ? 'fichiers' : 'fichier', nFiles > 1 ? 'files' : 'file')} · <b>${nf(t)}</b> triangles · ~${(bytes / 1048576).toFixed(1)} ${tr('Mo', 'MB')}`;
+    $('expCount').textContent = `${on.length} / ${list.length}`;
+    document.querySelectorAll('[data-eopt]').forEach(b => b.setAttribute('aria-pressed', String(opt[b.dataset.eopt] === b.dataset.v)));
+    $('expSub').checked = opt.sub;
+    if (document.activeElement !== $('expPrefix')) $('expPrefix').value = prefix();
+    $('expRatio').value = Math.round(opt.ratio * 100);
+    $('expRatioOut').textContent = opt.ratio >= 0.999 ? tr('aucune', 'none') : `${Math.round(opt.ratio * 100)} %`;
+    $('expDirName').textContent = dir ? dir.name + (opt.sub ? '\\' + safe(prefix()) : '') : (canPickDir ? tr('Aucun dossier choisi : ZIP téléchargé', 'No folder chosen: ZIP download') : tr('ZIP téléchargé (dossiers non disponibles ici)', 'ZIP download (folders not available here)'));
+    $('expDirBtn').hidden = !canPickDir;
+    $('expGo').disabled = !on.length || busy;
+    const ps = plate.userData.size;
+    $('expPlate').textContent = ps ? tr(`Plateau : ${ps[0].toFixed(0)} × ${ps[1].toFixed(0)} mm`, `Plate: ${ps[0].toFixed(0)} × ${ps[1].toFixed(0)} mm`) : '';
+    for (const p of list) { const g = objs.get(p.id); if (g) g.visible = !excluded(p); }
+  }
+  function fileName(p) {
+    if (opt.files === 'merged') return safe(prefix()) + '.stl';
+    const used = new Map();
+    for (const q of pieces()) {
+      if (excluded(q)) continue;
+      const base = `${safe(prefix())}_${safe(q.name)}`, n = (used.get(base) || 0) + 1;
+      used.set(base, n);
+      if (q === p) return base + (n > 1 ? '_' + n : '') + '.stl';
+    }
+    return `${safe(prefix())}_${safe(p.name)}.stl`;
+  }
+  function thumb(p, url) {
+    const li = document.querySelector(`#expList [data-epiece="${p.id}"] .ethumb`);
+    if (li && !li.querySelector('img')) li.innerHTML = `<img src="${url}" alt="">`;
+  }
+
+  // ------------------------------------------------------------------ export
+  async function run() {
+    if (busy) return;
+    const list = pieces().filter(p => !excluded(p));
+    if (!list.length) return;
+    busy = true;
+    const bar = $('expProgress');
+    bar.hidden = false;
+    const step = (k, n, msg) => { bar.querySelector('i').style.width = (k / n * 100).toFixed(0) + '%'; bar.querySelector('span').textContent = msg; };
+    render();
+    try {
+      const mmK = 1 / upm(), ascii = opt.format === 'ascii';
+      const parts = [];
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        step(i, list.length + 1, tr(`Prépare « ${p.name} »…`, `Preparing "${p.name}"…`));
+        await new Promise(r => setTimeout(r, 0));
+        const { pos, idx } = await exportGeometry(p, opt.ratio);
+        const pl = place.get(p), q = pl?.q || new THREE.Quaternion(), at = pl?.at || new THREE.Vector3();
+        // pose sur le plateau (Y haut), puis mm et Z vers le haut : (x, y, z) -> (x, -z, y)
+        const out = new Float32Array(pos.length), v = new THREE.Vector3();
+        for (let k = 0; k < pos.length; k += 3) {
+          v.set(pos[k], pos[k + 1], pos[k + 2]).applyQuaternion(q);
+          if (opt.files === 'merged') v.add(at); else v.y += at.y;
+          out[k] = v.x * mmK; out[k + 1] = -v.z * mmK; out[k + 2] = v.y * mmK;
+        }
+        parts.push({ p, pos: out, idx });
+      }
+      step(list.length, list.length + 1, tr('Écriture des fichiers…', 'Writing files…'));
+      const files = [];
+      if (opt.files === 'merged') {
+        let nv = 0, nt = 0;
+        for (const x of parts) { nv += x.pos.length / 3; nt += x.idx.length / 3; }
+        const P = new Float32Array(nv * 3), I = new Uint32Array(nt * 3);
+        let ov = 0, ot = 0;
+        for (const x of parts) { P.set(x.pos, ov * 3); for (let k = 0; k < x.idx.length; k++) I[ot * 3 + k] = x.idx[k] + ov; ov += x.pos.length / 3; ot += x.idx.length / 3; }
+        files.push({ name: fileName(list[0]), data: stl(P, I, prefix(), ascii), tris: nt });
+      } else {
+        for (const x of parts) {
+          // chaque pièce centrée sur le plateau, posée à z = 0
+          let mnx = Infinity, mny = Infinity, mxx = -Infinity, mxy = -Infinity, mnz = Infinity;
+          for (let k = 0; k < x.pos.length; k += 3) { mnx = Math.min(mnx, x.pos[k]); mxx = Math.max(mxx, x.pos[k]); mny = Math.min(mny, x.pos[k + 1]); mxy = Math.max(mxy, x.pos[k + 1]); mnz = Math.min(mnz, x.pos[k + 2]); }
+          const cx = (mnx + mxx) / 2, cy = (mny + mxy) / 2;
+          for (let k = 0; k < x.pos.length; k += 3) { x.pos[k] -= cx; x.pos[k + 1] -= cy; x.pos[k + 2] -= mnz; }
+          files.push({ name: fileName(x.p), data: stl(x.pos, x.idx, x.p.name, ascii), tris: x.idx.length / 3 });
+        }
+      }
+      const sub = opt.sub ? safe(prefix()) : null;
+      let where;
+      if (dir) {
+        let target = dir;
+        if ((await dir.queryPermission?.({ mode: 'readwrite' })) === 'prompt') await dir.requestPermission({ mode: 'readwrite' });
+        if (sub) target = await dir.getDirectoryHandle(sub, { create: true });
+        for (const f of files) {
+          const fh = await target.getFileHandle(f.name, { create: true });
+          const w = await fh.createWritable();
+          await w.write(f.data); await w.close();
+        }
+        where = dir.name + (sub ? '\\' + sub : '');
+      } else {
+        const zipFiles = files.map(f => ({ name: (sub ? sub + '/' : '') + f.name, data: f.data }));
+        if (files.length === 1 && !sub) await saveFile(files[0].name, files[0].data);
+        else await saveFile(safe(prefix()) + '_STL.zip', makeZip(zipFiles));
+        where = tr('téléchargements', 'downloads');
+      }
+      const tot = files.reduce((s, f) => s + f.tris, 0);
+      step(1, 1, tr(`${files.length} STL exporté${files.length > 1 ? 's' : ''} · ${nf(tot)} triangles → ${where}`, `${files.length} STL exported · ${nf(tot)} triangles → ${where}`));
+      ctx.toast(tr(`${files.length} STL exporté${files.length > 1 ? 's' : ''} dans ${where}`, `${files.length} STL exported to ${where}`));
+    } catch (err) {
+      console.error(err);
+      if (err?.name === 'AbortError') { bar.hidden = true; }
+      else { step(0, 1, tr('Export impossible : ', 'Export failed: ') + (err.message || err)); ctx.toast(tr('Export impossible : ', 'Export failed: ') + (err.message || err)); }
+    } finally { busy = false; render(); }
+  }
+
+  // ------------------------------------------------------------------ événements
+  document.addEventListener('click', async e => {
+    if (!active) return;
+    const b = e.target.closest('[data-eopt], #expDirBtn, #expGo, #expBack');
+    if (!b) return;
+    if (b.dataset.eopt) { opt[b.dataset.eopt] = b.dataset.v; keep(); if (b.dataset.eopt === 'orient') layout(); render(); }
+    else if (b.id === 'expDirBtn') {
+      try { dir = await window.showDirectoryPicker({ id: 'plasma-stl', mode: 'readwrite' }); } catch (err) { if (err?.name !== 'AbortError') ctx.toast(tr('Dossier non disponible : ', 'Folder not available: ') + err.message); }
+      render();
+    } else if (b.id === 'expGo') run();
+    else if (b.id === 'expBack') ctx.setMode('cut');
+  });
+  $('expList').addEventListener('change', e => { const c = e.target.closest('[data-incl]'); if (c) toggleExclude(c.dataset.incl); });
+  $('expList').addEventListener('click', e => {
+    const li = e.target.closest('[data-epiece]');
+    if (!li || e.target.closest('.echk')) return;
+    S.sel = li.dataset.epiece === S.sel ? null : li.dataset.epiece;
+    outlines(); renderDash(); render();
+  });
+  $('expSub').addEventListener('change', e => { opt.sub = e.target.checked; keep(); render(); });
+  $('expPrefix').addEventListener('input', e => { opt.prefix = e.target.value.trim(); render(); });
+  $('expRatio').addEventListener('input', e => { opt.ratio = Math.max(0.05, +e.target.value / 100); keep(); render(); });
+
+  return {
+    enter() { active = true; if (!plate.parent) root.add(plate); layout(); render(); },
+    leave() { active = false; plate.removeFromParent(); for (const g of objs.values()) g.visible = true; },
+    layout() { if (active) { layout(); render(); } },
+    render, thumb,
+    update() { /* plateau immobile */ },
+  };
+}

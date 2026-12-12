@@ -14,6 +14,7 @@ import { exportMerged, exportParts, exportJSON } from './io.js';
 import { brickMenu } from './brickmenu.js';
 import { applyTheme, savedTheme, SOCKET_ICONS } from './atelier.js';
 import { createPoseMode } from './posemode.js';
+import { createPrintModes } from './cutter/cutter.js';
 import { sfx } from './sfx.js';
 
 // Le path tracing n'est proposé que dans l'app Windows (desktop/ : Electron expose window.plasmaDesktop).
@@ -152,6 +153,7 @@ function applyMaterials() {
   refreshBrickMaterials(model.root, vp, rec);
   testModel?.refresh();
   poseMode?.refresh();
+  printModes?.refresh();
 }
 function setSelected(id) {
   ui.sel = id;
@@ -190,7 +192,10 @@ function travel(d) {
   syncUndo();
   poseMode?.refresh();
 }
-function syncUndo() { $('undoBtn').disabled = hIndex <= 0; $('redoBtn').disabled = hIndex >= history.length - 1; }
+function syncUndo() {
+  if (printModes?.active) { $('undoBtn').disabled = !printModes.canUndo; $('redoBtn').disabled = !printModes.canRedo; return; }
+  $('undoBtn').disabled = hIndex <= 0; $('redoBtn').disabled = hIndex >= history.length - 1;
+}
 
 // ---------- pose ----------
 // La pose vient du Rig Lab : poses de départ partagées, ou « Mes poses » enregistrées là-bas.
@@ -246,7 +251,7 @@ let figureThumbTimer = 0;
 const poseThumbs = new Map();   // id de pose -> vignette (bandeau Poses et bibliothèque du mode Pose)
 function scheduleFigureThumbs() { clearTimeout(figureThumbTimer); figureThumbTimer = setTimeout(renderFigureThumbs, 500); }
 function renderFigureThumbs() {
-  if (!model || ui.test) return;
+  if (!model || ui.test || isPrint()) return;
   const sel = ui.sel;
   setSelected(null);
   // les vignettes se rendent sur le low, bien plus léger
@@ -494,8 +499,11 @@ function setStep(step) {
   if (skel) skel.visible = ui.rig && ui.mode !== 'pose';
   renderSteps(); renderPins(); renderCustomize();
 }
-// ---------- mode Build / Pose ----------
+// ---------- mode Build / Pose / Cutter / Export ----------
 let poseMode = null;
+let printModes = null;     // Cutter et Export (js/cutter/) : la figurine figée en pièces imprimables
+const isPrint = (m = ui.mode) => m === 'cut' || m === 'export';
+const modeUrl = m => 'index.html' + (m === 'build' ? '' : '?mode=' + m);
 // « Builder » et « Pose » dans la barre du haut : même page, on change seulement de mode (pas de rechargement).
 // Le panneau de gauche reste le même : Bibliothèque en Build, Posing presets en Pose.
 function renderNavMode() {
@@ -510,7 +518,6 @@ function renderNavMode() {
 document.querySelectorAll('.mainnav [data-navmode]').forEach(a => a.addEventListener('click', e => {
   e.preventDefault();
   if (a.dataset.navmode !== ui.mode) setMode(a.dataset.navmode);
-  window.history.replaceState(null, '', 'index.html' + (ui.mode === 'pose' ? '?mode=pose' : ''));
 }));
 // Taille des vignettes (une par panneau : Bibliothèque, Posing presets) et largeur du panneau, gardées sur ce poste
 let syncLibThumb = () => {};
@@ -545,7 +552,20 @@ function setMode(mode) {
   document.body.dataset.mode = mode;
   renderNavMode();
   save();
+  window.history.replaceState(null, '', modeUrl(mode));
   if (!poseMode) return;
+  if (isPrint(mode)) {
+    if (hold.active) hold.cancel();
+    vp.gizmo.detach();
+    setSelected(null);
+    poseMode.leave();
+    if (skel) skel.visible = false;
+    printModes.enter(mode).then(syncUndo);
+    syncUndo();
+    return;
+  }
+  printModes?.leave();
+  syncUndo();
   if (mode === 'pose') {
     if (hold.active) hold.cancel();
     vp.gizmo.detach();
@@ -650,6 +670,25 @@ function brickPrintMeshes(sid) {
   g.removeFromParent();
   return out;
 }
+// Cutter : ce qui part à l'impression, figé dans la pose actuelle (le high de l'ork et des briques).
+function printSources() {
+  const out = [];
+  const ork = (src, label, mat, names) => { const ms = model.bakedMeshes(names); if (ms.length) out.push({ src, label, mat, meshes: ms }); };
+  ork('body', tr('Corps', 'Body'), 'skin', ['BODY_high']);
+  if (!state.placed.head) {
+    ork('head', tr('Tête', 'Head'), 'skin', ['HEAD_high']);
+    ork('teeth', tr('Dents', 'Teeth'), 'bone', [model.teethName()]);
+    ork('eyes', tr('Yeux', 'Eyes'), 'eye', ['EYES']);
+  }
+  for (const sid of placedOrder()) out.push({ src: sid, label: rec(state.placed[sid].brick).name, mat: 'metal', meshes: brickPrintMeshes(sid) });
+  return out;
+}
+// Ce qui change la géométrie figée : si ça bouge dans le Builder, la préparation du Cutter est à refaire.
+function printSignature() {
+  const { placed, pose, poseId, curl, fingers, scale, morph } = state;
+  const bricks = Object.values(placed).map(p => { const r = rec(p.brick); return r ? r.id + ':' + (r.updated || '') : p.brick; });
+  return JSON.stringify({ placed, pose, poseId, curl, fingers, scale, morph, bricks });
+}
 async function doExport(kind) {
   $('exportMenu').hidden = true;
   $('exportMenuBtn').setAttribute('aria-expanded', 'false');
@@ -699,17 +738,20 @@ document.addEventListener('click', e => {
   else if (d.lod) { ui.lod = d.lod; rebuild(); save(); renderOrk(); renderPrintInfo(); }
   else if (d.mirror && ui.sel && state.placed[ui.sel]) { const xf = state.placed[ui.sel].xf; const i = 'xyz'.indexOf(d.mirror); xf.m[i] = !xf.m[i]; applyXf(inst[ui.sel].offset, xf); commit(); renderCustomize(); }
   else if (d.shade) { ui.shade = d.shade; applyMaterials(); renderSteps(); }
-  else if (d.export) doExport(d.export);
+  else if (d.export === 'prepare') setMode('cut');
+  else if (d.export && d.export !== 'prepare') doExport(d.export);
 });
 
-$('exportBtn').addEventListener('click', () => doExport('merged'));
+// Exporter : l'espace Export (pièces préparées dans le Cutter) ; le menu garde les exports rapides.
+$('exportBtn').addEventListener('click', () => { if (ui.mode !== 'export') setMode('export'); });
 $('exportMenuBtn').addEventListener('click', () => { const m = $('exportMenu'); m.hidden = !m.hidden; $('exportMenuBtn').setAttribute('aria-expanded', String(!m.hidden)); });
-$('undoBtn').addEventListener('click', () => travel(-1));
-$('redoBtn').addEventListener('click', () => travel(1));
+$('undoBtn').addEventListener('click', () => { if (printModes?.active) printModes.undo(); else travel(-1); syncUndo(); });
+$('redoBtn').addEventListener('click', () => { if (printModes?.active) printModes.redo(); else travel(1); syncUndo(); });
 $('frameBtn').addEventListener('click', () => model && vp.frameObject(model.root));
 // F et le bouton Cadrer de la barre de navigation : la sélection (brique, ou os en mode Pose), sinon l'ork
 vp.onFocus = () => {
   if (!model) return;
+  if (printModes?.active) { printModes.focus(); return; }
   if (ui.mode === 'pose' && poseMode) { poseMode.focus(); return; }
   if (!(ui.sel && inst[ui.sel])) { vp.frameObject(model.root); return; }
   const c = new THREE.Box3().setFromObject(inst[ui.sel].meshes).getCenter(new THREE.Vector3());
@@ -815,7 +857,7 @@ $('xf').addEventListener('change', e => onXfInput(e, true));
 
 // Gizmo : le réglage manuel de la brique (relatif à son socket).
 vp.gizmo.addEventListener('objectChange', () => {
-  if (ui.mode === 'pose') return;
+  if (ui.mode !== 'build') return;
   const o = vp.gizmo.object, p = state.placed[ui.sel];
   if (!o || !p) return;
   p.xf.p = o.position.toArray().map(v => +v.toFixed(3));
@@ -826,14 +868,14 @@ vp.gizmo.addEventListener('objectChange', () => {
   else p.xf.s = +(a[1] / sc[1]).toFixed(3);
   applyXf(o, p.xf);
 });
-vp.gizmo.addEventListener('mouseUp', () => { if (ui.mode === 'pose') return; commit(); renderCustomize(); scheduleFigureThumbs(); });
+vp.gizmo.addEventListener('mouseUp', () => { if (ui.mode !== 'build') return; commit(); renderCustomize(); scheduleFigureThumbs(); });
 
 // Sélection au clic dans le viewport : une brique posée, ou rien.
 const ray = new THREE.Raycaster();
 let downAt = null;
 $('vpCanvas').addEventListener('pointerdown', e => { downAt = e.button === 0 && !vp.navBlocks(e) ? [e.clientX, e.clientY] : null; });
 $('vpCanvas').addEventListener('pointerup', e => {
-  if (!model || ui.test || ui.mode === 'pose' || !downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4 || vp.gizmo.dragging) return;
+  if (!model || ui.test || ui.mode !== 'build' || !downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4 || vp.gizmo.dragging) return;
   const r = e.target.getBoundingClientRect();
   ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1), vp.camera);
   const meshes = [];
@@ -875,6 +917,11 @@ document.addEventListener('pointerup', () => {
 document.addEventListener('keydown', e => {
   if (e.target.closest('input, select, textarea')) return;
   const k = e.key.toLowerCase();
+  if (printModes?.active) {
+    if (printModes.onKey(e)) { syncUndo(); return; }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && (k === '4' || k === '5' || k === '6')) { ui.shade = { 4: 'wire', 5: 'resin', 6: 'paint' }[k]; applyMaterials(); renderSteps(); }
+    return;
+  }
   if (k === 'escape' && hold.active) { hold.cancel(); return; }
   if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); travel(e.shiftKey ? 1 : -1); return; }
   if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); travel(1); return; }
@@ -899,8 +946,9 @@ let infoT = 0;
 vp.onFrame = dt => {
   hold.update(dt, applySquash);
   poseMode?.update();
+  printModes?.update(dt);
   if ((ui.quality === 'pt' || ui.quality === 'bhq') && (infoT += dt) > 0.25) { infoT = 0; renderInfo(); renderGIInfo(); }
-  if (!model || $('pins').hidden || ui.mode === 'pose') return;
+  if (!model || $('pins').hidden || ui.mode !== 'build') return;
   const el = $('vp'), w = el.clientWidth, h = el.clientHeight;
   for (const b of $('pins').children) {
     if (!sockets.has(b.dataset.socket)) continue;
@@ -943,7 +991,7 @@ document.addEventListener('visibilitychange', async () => {
 
 // ---------- démarrage ----------
 applyTheme(ui.theme);
-{ const q = new URLSearchParams(location.search).get('mode'); if (q === 'pose' || q === 'build') ui.mode = q; }
+{ const q = new URLSearchParams(location.search).get('mode'); if (['pose', 'build', 'cut', 'export'].includes(q)) ui.mode = q; }
 document.body.dataset.mode = ui.mode;
 renderNavMode();
 renderSteps(); renderViews(); renderOrk(); renderPoses(); renderRenderPanel(); syncUndo();
@@ -985,10 +1033,18 @@ try {
     thumb: id => poseThumbs.get(id),
     listChanged: () => { $('poseRow').innerHTML = ''; renderPoses(); scheduleFigureThumbs(); },
   });
-  setMode(ui.mode);
+  printModes = createPrintModes({
+    vp, thumbs, toast, mmPerUnit, projectName, syncUndo,
+    figure: model.root,
+    sources: printSources,
+    joints: () => { model.root.updateMatrixWorld(true); return Object.fromEntries(model.bones.map(b => [b.name, b.getWorldPosition(new THREE.Vector3())])); },
+    signature: printSignature,
+    setMode: m => { if (m !== ui.mode) setMode(m); },
+  });
   vp.frameObject(model.root, new THREE.Vector3(0.55, 0.28, 1), true);
+  setMode(ui.mode);
   $('loading').hidden = true;
-  window.builder = { model, vp, get state() { return state; }, ui, sockets: () => sockets, inst, recs, place, select, startHold, hold, setMode, poseMode };
+  window.builder = { model, vp, get state() { return state; }, ui, sockets: () => sockets, inst, recs, place, select, startHold, hold, setMode, poseMode, printModes };
 } catch (err) {
   console.error(err);
   const l = $('loading');
