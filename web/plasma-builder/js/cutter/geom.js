@@ -542,16 +542,15 @@ export function cutPiece(chunks, o, n, opts) {
     const cp = caps(s.pos, s.loops, s.VP, o, basis);
     return { c, s, cp };
   });
-  // tenon : dans le plus grand polygone de bouchon
-  let pinAt = null;
-  if (opts.pin?.on) {
+  // tenon : dans le plus grand polygone de bouchon (son pôle est gardé même sans tenon, pour l'éditer après)
+  let pinAt = null, pole = null;
+  {
     let best = null;
     for (const w of work) if (w.cp) for (const poly of w.cp.polys) if (!best || poly.area > best.poly.area) best = { w, poly };
     if (best) {
-      const pole = poleOf(best.poly), pin = opts.pin;
-      const wall = 0.45 * upm, clear = Math.max(0, pin.clear) * upm;
-      let r = Math.min(pin.d / 2 * upm, pole.d - wall - clear);
-      if (r >= 0.25 * upm) pinAt = { w: best.w, poly: best.poly, c2: new THREE.Vector2(pole.x, pole.y), r, clear, len: Math.max(0.3, pin.len) * upm, sides: pin.shape === 'key' ? 6 : 24, maleOnPlus: pin.male !== 'rest' };
+      pole = poleOf(best.poly);
+      const r = opts.pin?.on ? pinRadius(pole.d, opts.pin, upm) : 0;
+      if (r > 0) pinAt = { w: best.w, poly: best.poly, c2: new THREE.Vector2(pole.x, pole.y), r, clear: Math.max(0, opts.pin.clear) * upm, len: Math.max(0.3, opts.pin.len) * upm, sides: opts.pin.shape === 'key' ? 6 : 24, maleOnPlus: opts.pin.male !== 'rest' };
     }
   }
   const plus = [], minus = [], loops3 = [];
@@ -630,7 +629,33 @@ export function cutPiece(chunks, o, n, opts) {
   // chunks non coupés : entiers d'un côté ou de l'autre (décidé plus bas avec les coques libres)
   const loose = parts.filter(p => !p.s).map(p => p.c);
   const pin = pinAt ? { c: new THREE.Vector3(...P3(pinAt.c2)), r: pinAt.r, len: pinAt.len, depth: pinAt.depth, sides: pinAt.sides, maleOnPlus: pinAt.maleOnPlus } : null;
-  return { ok: true, plus, minus, loose, loops3, open, pin, wantedPin: !!opts.pin?.on };
+  const poleOut = pole ? { c: new THREE.Vector3(...P3(pole)), d: pole.d } : null;
+  return { ok: true, plus, minus, loose, loops3, open, pin, pole: poleOut, wantedPin: !!opts.pin?.on };
+}
+
+// Rayon réel du tenon dans un bouchon dont le pôle est à d du bord (0 : trop fin).
+export function pinRadius(d, pin, upm = 1) {
+  const wall = 0.45 * upm, clear = Math.max(0, pin.clear) * upm;
+  const r = Math.min(pin.d / 2 * upm, d - wall - clear);
+  return r >= 0.25 * upm ? r : 0;
+}
+
+// Aperçu du tenon avant la coupe : pôle du plus grand bouchon (contours du plan dans le disque), par chunk.
+export function capPole(chunks, o, n, R) {
+  const { u, v } = planeBasis(n);
+  let best = null;
+  for (const c of chunks) {
+    const loops2 = [];
+    for (const l of planeLoops(c, distances(c.pos, o, n), o, n, R).loops) {
+      const pts = l.pts, p2 = [];
+      for (let i = 0; i < pts.length; i += 3) { const x = pts[i] - o.x, y = pts[i + 1] - o.y, z = pts[i + 2] - o.z; p2.push(new THREE.Vector2(x * u.x + y * u.y + z * u.z, x * v.x + y * v.y + z * v.z)); }
+      if (p2.length >= 3) loops2.push(p2);
+    }
+    for (const poly of nest(loops2)) if (!best || poly.area > best.area) best = poly;
+  }
+  if (!best) return null;
+  const p = poleOf(best);
+  return { c: new THREE.Vector3().copy(o).addScaledVector(u, p.x).addScaledVector(v, p.y), d: p.d };
 }
 
 // Coques (composantes connexes) d'un chunk : liste de chunks.

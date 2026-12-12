@@ -10,7 +10,7 @@
 //   Builder n'a pas changé.
 import * as THREE from 'three';
 import { MeshBVH, acceleratedRaycast } from 'three-mesh-bvh';
-import { weld, analyze, clean, cutPiece, sliceContours, autoRadius, shells, PointGrid, chunkDist, volume, mergeChunks, chunkBox, TAG } from './geom.js';
+import { weld, analyze, clean, cutPiece, sliceContours, autoRadius, shells, PointGrid, chunkDist, volume, mergeChunks, chunkBox, TAG, planeBasis, capPole, pinRadius } from './geom.js';
 import { createExportMode } from './export.js';
 
 const $ = id => document.getElementById(id);
@@ -207,8 +207,9 @@ export function createPrintModes(ctx) {
       S.session = {
         sig: ctx.signature(), at: Date.now(), cleaned: cleanIt, report, ops: [], hist: [], fut: [], next: 2,
         upm: 1 / ctx.mmPerUnit(), joints: ctx.joints(), box, height: size.y,
-        pieces: [{ id: 'p1', name: tr('Figurine', 'Figure'), origin: 'figure', chunks }],
+        base: [{ id: 'p1', name: tr('Figurine', 'Figure'), origin: 'figure', chunks }],
       };
+      S.session.pieces = S.session.base.map(p => ({ ...p, chunks: p.chunks.slice() }));
       S.sel = null; S.hover = null;
       for (const c of chunks) displayGeoms(c);
       if (replay?.length) {
@@ -316,6 +317,56 @@ export function createPrintModes(ctx) {
     return off.toArray();
   }
 
+  // Pièce coupée : elle s'écarte un peu, dans l'axe de la coupe (le sens de la flèche du plan).
+  function floatAlong(p, parent, n) {
+    const s = S.session, base = parent ? floatOf(parent) : new THREE.Vector3();
+    const b = pieceBox(p), size = b.getSize(new THREE.Vector3()).length();
+    const others = pieces().filter(q => q.id !== p.id && q.id !== parent?.id).map(q => pieceBox(q).translate(floatOf(q)));
+    let dist = Math.max(size * 0.8, s.height * 0.08);
+    for (let k = 0; k < 10; k++) {
+      const at = b.clone().translate(base.clone().addScaledVector(n, dist));
+      if (!others.some(o => o.intersectsBox(at))) break;
+      dist += size * 0.3;
+    }
+    return base.clone().addScaledVector(n, dist).toArray();
+  }
+  // Rejoue toute la préparation depuis la figurine convertie (modifier le tenon d'une coupe, annuler une coupe).
+  function rebuild(ops, focusId = null) {
+    const s = S.session;
+    snapshot();
+    s.pieces = s.base.map(p => ({ ...p, chunks: p.chunks.slice() }));
+    s.next = 2; s.ops = [];
+    for (const op of ops) { const r = apply(op, true); if (!r.ok) console.warn('cutter: op non rejouée', op, r.msg); }
+    for (const p of s.pieces) p.born = p.id === focusId ? performance.now() : 0;
+    if (!byId(S.sel)) S.sel = null;
+    save(); syncScene(); renderAll();
+  }
+  function busyRun(msg, fn) {
+    if (S.busy) return;
+    S.busy = true;
+    ctx.toast(msg);
+    setTimeout(() => { try { fn(); } finally { S.busy = false; renderAll(); } }, 40);
+  }
+  function editCut(id, pin) {
+    const ops = S.session.ops.map(op => op.t === 'cut' && op.id === id ? { ...op, pin: pin.on ? { ...pin } : { on: false } } : op);
+    busyRun(tr('Recalcul du tenon…', 'Rebuilding the pin…'), () => { rebuild(ops, id); S.sel = id; S.edit = null; ctx.toast(tr('Tenon modifié', 'Pin updated')); });
+  }
+  function resetCut(id) {
+    const s = S.session, cut = s.ops.find(op => op.t === 'cut' && op.id === id);
+    if (!cut) return;
+    const drop = new Set([id]), ops = [];
+    for (const op of s.ops) {
+      if (op === cut) continue;
+      if (drop.has(op.piece)) { if (op.id) drop.add(op.id); continue; }
+      ops.push(op);
+    }
+    const n = drop.size - 1;
+    busyRun(tr('Annulation de la coupe…', 'Undoing the cut…'), () => {
+      rebuild(ops); S.sel = cut.piece; S.edit = null;
+      ctx.toast(tr(`Coupe annulée${n ? ` (et ${n} pièce${n > 1 ? 's' : ''} qui en dépendai${n > 1 ? 'ent' : 't'})` : ''} · Ctrl+Z pour revenir`, `Cut undone${n ? ` (and ${n} dependent piece${n > 1 ? 's' : ''})` : ''} · Ctrl+Z to go back`));
+    });
+  }
+
   // Noms uniques (un fichier STL par pièce) : « Tête », « Tête 2 »…
   function uniqueName(name) {
     const taken = new Set(pieces().map(p => p.name));
@@ -357,11 +408,11 @@ export function createPrintModes(ctx) {
       if (!silent) snapshot();
       const id = op.id || newId();
       if (op.id) s.next = Math.max(s.next, +op.id.slice(1) + 1);
-      const cutInfo = { o: op.o, n: op.n, loops: res.loops3, pin: res.pin && { c: res.pin.c.toArray(), r: res.pin.r, sides: res.pin.sides, maleOnPlus: res.pin.maleOnPlus }, wantedPin: res.wantedPin, open: res.open };
+      const cutInfo = { o: op.o, n: op.n, loops: res.loops3, pin: res.pin && { c: res.pin.c.toArray(), r: res.pin.r, len: res.pin.len, sides: res.pin.sides, maleOnPlus: res.pin.maleOnPlus }, pole: res.pole && { c: res.pole.c.toArray(), d: res.pole.d }, wantedPin: res.wantedPin, open: res.open };
       const rest = { ...piece, chunks: minus };
       const ext = { id, name: uniqueName(op.name || tr(`Pièce ${id.slice(1)}`, `Piece ${id.slice(1)}`)), origin: 'cut', parent: piece.id, chunks: plus, cut: cutInfo };
       replace(piece.id, [rest, ext]);
-      ext.float = floatFor(ext, piece);
+      ext.float = floatAlong(ext, piece, n);
       ext.born = performance.now();
       s.ops.push({ ...op, id });
       return { ok: true, id, res };
@@ -445,6 +496,7 @@ export function createPrintModes(ctx) {
   }
   function clearPlane() {
     if (!S.plane) return;
+    hidePinViz();
     if (vp.gizmo.object === S.plane.g) vp.gizmo.detach();
     S.plane.g.removeFromParent(); S.plane.contour.removeFromParent();
     S.plane = null;
@@ -472,6 +524,8 @@ export function createPrintModes(ctx) {
       P.contour.geometry = new THREE.BufferGeometry();
       P.contour.geometry.setAttribute('position', new THREE.BufferAttribute(all, 3));
       P.segCount = n / 6;
+      P.pole = S.pin.on ? capPole(piece.chunks, P.o, P.n, P.r) : null;
+      planePinViz();
       renderPlaneInfo();
     };
     if (now) upd(); else contourT = setTimeout(upd, 40);
@@ -548,13 +602,93 @@ export function createPrintModes(ctx) {
     // marge : les barres d'outils recouvrent les bords de la vue
     const inside = [0, 1, 2, 3, 4, 5, 6, 7].every(i => {
       const c = new THREE.Vector3(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, i & 4 ? b.max.z : b.min.z).project(vp.camera);
-      return c.z < 1 && Math.abs(c.x) < 0.72 && Math.abs(c.y) < 0.78;
+      return c.z < 1 && Math.abs(c.x) < 0.82 && Math.abs(c.y) < 0.85;
     });
     if (inside) return;
-    const all = new THREE.Box3();
-    for (const q of pieces()) all.union(pieceBox(q).translate(floatOf(q)));
-    vp.frameSphere(all.getBoundingSphere(new THREE.Sphere()));
+    // cadrage local : la pièce à sa place d'origine et là où elle flotte (pas toute la scène)
+    const par = byId(p.parent), home = pieceBox(p).translate(par ? floatOf(par) : new THREE.Vector3());
+    const sph = home.union(b).getBoundingSphere(new THREE.Sphere());
+    sph.radius *= 1.15;
+    vp.frameSphere(sph);
   }
+  // ------------------------------------------------------------------ aperçu du tenon (avant la coupe et en édition)
+  const pinMat = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.92, depthTest: false, depthWrite: false });
+  const holeMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.8, depthTest: false });
+  addEventListener('plasma-faction', () => pinMat.color.copy(accent));
+  let pinViz = null;
+  function hidePinViz() {
+    if (!pinViz) return;
+    pinViz.removeFromParent();
+    pinViz.traverse(o => o.geometry?.dispose());
+    pinViz = null;
+  }
+  // at : { c (Vector3, repère pièce), n, r, len, clear, sides, maleOnPlus } ; offset : position de flottaison
+  function showPinViz(at, offset) {
+    hidePinViz();
+    if (!at || !S.session) return;
+    const upm = S.session.upm, { u, v } = planeBasis(at.n);
+    const g = new THREE.Group();
+    g.userData.helper = true;
+    g.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(u, v, at.n));
+    g.position.copy(at.c).add(offset);
+    const ringPts = r => Array.from({ length: at.sides }, (_, i) => { const a = 0.3 + i / at.sides * Math.PI * 2; return new THREE.Vector2(Math.cos(a) * r, Math.sin(a) * r); });
+    const dir = at.maleOnPlus ? -1 : 1;                 // le tenon sort de la pièce extraite vers le reste (−n), ou l'inverse
+    const male = new THREE.Mesh(new THREE.ExtrudeGeometry(new THREE.Shape(ringPts(at.r)), { depth: at.len, bevelEnabled: false, curveSegments: 1 }), pinMat);
+    if (dir < 0) male.position.z = -at.len;
+    male.renderOrder = 41; male.userData.helper = true;
+    // logement : jeu autour du tenon, un peu plus profond
+    const hr = at.r + at.clear * upm, hd = dir * (at.len + 0.2 * upm), hp = ringPts(hr), segs = [];
+    for (let i = 0; i < hp.length; i++) {
+      const a = hp[i], b = hp[(i + 1) % hp.length];
+      segs.push(a.x, a.y, 0, b.x, b.y, 0, a.x, a.y, hd, b.x, b.y, hd);
+      if (i % Math.max(1, Math.round(hp.length / 6)) === 0) segs.push(a.x, a.y, 0, a.x, a.y, hd);
+    }
+    const lg = new THREE.BufferGeometry();
+    lg.setAttribute('position', new THREE.Float32BufferAttribute(segs, 3));
+    const hole = new THREE.LineSegments(lg, holeMat);
+    hole.renderOrder = 42; hole.userData.helper = true;
+    g.add(male, hole);
+    root.add(g);
+    pinViz = g;
+  }
+  // tenon tel qu'il sortira pour un pôle de bouchon donné et des réglages donnés (null : pas de tenon ou trop fin)
+  function pinAt(pole, n, pin) {
+    if (!pole || !pin.on) return null;
+    const upm = S.session.upm, r = pinRadius(pole.d, pin, upm);
+    if (!r) return null;
+    return { c: pole.c.clone(), n: n.clone().normalize(), r, len: Math.max(0.3, pin.len) * upm, clear: pin.clear, sides: pin.shape === 'key' ? 6 : 24, maleOnPlus: pin.male !== 'rest' };
+  }
+  function pinStatus(pole, pin) {
+    if (!pin.on) return '';
+    if (!pole) return tr('Tenon : pas de bouchon dans le disque', 'Pin: no cap inside the disc');
+    const upm = S.session.upm, r = pinRadius(pole.d, pin, upm), max = Math.max(0, (pole.d - 0.45 * upm - pin.clear * upm) * 2 / upm);
+    if (!r) return tr('Tenon : bouchon trop fin, pas de tenon', 'Pin: cap too thin, no pin');
+    if (r < pin.d / 2 * upm - 1e-6) return tr(`Tenon réduit à ⌀ ${(r * 2 / upm).toFixed(1)} mm (max pour ce bouchon)`, `Pin reduced to ⌀ ${(r * 2 / upm).toFixed(1)} mm (max for this cap)`);
+    return tr(`Tenon ⌀ ${pin.d} mm · max ici ⌀ ${max.toFixed(1)} mm`, `Pin ⌀ ${pin.d} mm · max here ⌀ ${max.toFixed(1)} mm`);
+  }
+  // aperçu du plan en cours
+  function planePinViz() {
+    const P = S.plane, piece = byId(P?.piece);
+    if (!P || !piece) return;
+    showPinViz(pinAt(P.pole, P.n, S.pin), S.mode === 'cut' ? floatOf(piece) : new THREE.Vector3());
+    const el = $('cutPinInfo');
+    if (el) { el.textContent = pinStatus(P.pole, S.pin); el.hidden = !S.pin.on; }
+  }
+  // aperçu en édition d'une pièce déjà coupée (à l'endroit du bouchon, sur le reste)
+  function editPinViz() {
+    const p = byId(S.sel), E = S.edit;
+    if (S.plane) return;
+    if (!E || !p || E.id !== p.id || !p.cut?.pole || S.mode !== 'cut') { hidePinViz(); return; }
+    // visible seulement pendant l'édition (réglage changé ou souris sur le bloc Tenon)
+    const op = cutOp(p);
+    if (!E.look && op && samePin(E.pin, pinOfOp(op))) { hidePinViz(); const el = $('editPinInfo'); if (el) el.textContent = pinStatus({ d: p.cut.pole.d }, E.pin); return; }
+    const par = byId(p.parent);
+    const pole = { c: V(p.cut.pole.c), d: p.cut.pole.d };
+    showPinViz(pinAt(pole, V(p.cut.n), E.pin), par ? floatOf(par) : new THREE.Vector3());
+    const el = $('editPinInfo');
+    if (el) el.textContent = pinStatus(pole, E.pin);
+  }
+
   function defaultName(jid) {
     const fr = { head: 'Tête', waist: 'Buste', shoulder: 'Bras', elbow: 'Avant-bras', wrist: 'Main', hip: 'Jambe', knee: 'Bas de jambe', ankle: 'Pied' };
     const en = { head: 'Head', waist: 'Torso', shoulder: 'Arm', elbow: 'Forearm', wrist: 'Hand', hip: 'Leg', knee: 'Lower leg', ankle: 'Foot' };
@@ -685,6 +819,7 @@ export function createPrintModes(ctx) {
       if (point) items.push({ k: 'cuthere', label: tr('Couper ici', 'Cut here'), hint: tr('plan perpendiculaire au membre', 'plane across the limb') });
       items.push({ sep: true });
     }
+    if (S.mode === 'cut' && cutOp(p)) items.push({ k: 'reset', label: tr('Annuler cette coupe', 'Undo this cut'), hint: tr('recolle la pièce à sa place', 'glues the piece back in place') });
     items.push({ k: 'rename', label: tr('Renommer la pièce', 'Rename the piece') });
     items.push({ k: 'focus', label: tr('Cadrer (F)', 'Frame (F)') });
     if (pieces().length > 1) items.push({ k: 'del', label: tr('Supprimer la pièce', 'Delete the piece'), danger: true });
@@ -701,6 +836,7 @@ export function createPrintModes(ctx) {
       if (k === 'solo') { const r2 = run({ t: 'solo', piece: pid, chunk }); if (r2?.ok) { S.sel = r2.id; renderAll(); keepInView(byId(r2.id)); ctx.toast(tr(`« ${c.label} » ajouté comme pièce seule`, `"${c.label}" added as a single piece`)); } }
       else if (k === 'delchunk') run({ t: 'delchunk', piece: pid, chunk });
       else if (k === 'cuthere') freePlane(p, point.clone().sub(floatOf(p)));
+      else if (k === 'reset') resetCut(pid);
       else if (k === 'rename') rename(pid);
       else if (k === 'focus') focusPiece(pid);
       else if (k === 'del') { run({ t: 'del', piece: pid }); S.sel = null; renderAll(); }
@@ -817,7 +953,61 @@ export function createPrintModes(ctx) {
       <dt>${tr('Maillage', 'Mesh')}</dt><dd class="${open ? 'warn' : 'ok'}">${open ? tr(`${open} bords ouverts`, `${open} open edges`) : tr('fermé (imprimable)', 'closed (printable)')}</dd></dl>
       <h3>${tr('Éléments', 'Elements')}</h3>
       <ul class="elist">${p.chunks.map((c, i) => `<li><span data-noi18n>${esc(c.label)}</span><small>${nf(c.idx.length / 3)}</small><button type="button" class="small-btn" data-solo="${i}" title="${tr('Copie l\'élément tel quel en pièce seule', 'Copies the element as is as a single piece')}">${tr('Pièce seule', 'Single piece')}</button></li>`).join('')}</ul>
+      ${cutEditHtml(p)}
       <div class="pm-row"><button type="button" id="cutFocus">${tr('Cadrer', 'Frame')}</button>${pieces().length > 1 ? `<button type="button" id="cutDel" class="danger">${tr('Supprimer', 'Delete')}</button>` : ''}</div>`;
+    editPinViz();
+  }
+  // Édition d'une coupe faite : tenon modifiable (aperçu en direct, « Appliquer » rejoue la préparation) et annulation.
+  const cutOp = p => p?.origin === 'cut' ? S.session.ops.find(op => op.t === 'cut' && op.id === p.id) : null;
+  const pinOfOp = op => op.pin?.on ? { ...S.pin, ...op.pin, on: true } : { ...S.pin, on: false };
+  const samePin = (a, b) => a.on === b.on && (!a.on || (a.shape === b.shape && a.male === b.male && +a.d === +b.d && +a.len === +b.len && +a.clear === +b.clear));
+  function cutEditHtml(p) {
+    const op = cutOp(p);
+    if (!op) { if (S.edit?.id !== p.id) S.edit = null; return ''; }
+    if (S.edit?.id !== p.id) S.edit = { id: p.id, pin: pinOfOp(op) };
+    const E = S.edit.pin, pr = (v, a, b) => (v === a ? ' aria-pressed="true"' : ' aria-pressed="false"') + ` data-v="${a}"${b ? ` title="${b}"` : ''}`;
+    const rng = (k, label, min, max, step) => `<label>${label} <output data-epo="${k}">${E[k]} mm</output><input type="range" data-ep="${k}" min="${min}" max="${max}" step="${step}" value="${E[k]}"></label>`;
+    return `<h3>${tr('Tenon de cette coupe', 'Pin of this cut')}</h3>
+      <div class="pinedit">
+        <label class="check pinchk"><input type="checkbox" data-ep="on" ${E.on ? 'checked' : ''}>${tr('Tenon d\'assemblage', 'Assembly pin')}</label>
+        <div class="pinset" ${E.on ? '' : 'hidden'}>
+          <div class="seg" role="group"><button type="button" data-eps="shape"${pr(E.shape, 'round')}>${tr('Rond', 'Round')}</button><button type="button" data-eps="shape"${pr(E.shape, 'key')}>${tr('Clé', 'Key')}</button></div>
+          ${rng('d', tr('Diamètre', 'Diameter'), 0.6, 4, 0.1)}${rng('len', tr('Longueur', 'Length'), 0.6, 5, 0.1)}${rng('clear', tr('Jeu', 'Clearance'), 0, 0.4, 0.05)}
+          <div class="seg" role="group"><button type="button" data-eps="male"${pr(E.male, 'cut')}>${tr('Sur la pièce', 'On the piece')}</button><button type="button" data-eps="male"${pr(E.male, 'rest')}>${tr('Sur le reste', 'On the rest')}</button></div>
+        </div>
+        <p class="cutinfo" id="editPinInfo"></p>
+        <button type="button" class="wide primary-soft" id="editPinGo" ${samePin(E, pinOfOp(op)) ? 'disabled' : ''}>${tr('Appliquer au tenon', 'Apply to the pin')}</button>
+      </div>
+      <button type="button" class="wide" id="cutReset" title="${tr('Recolle la pièce sur ce dont elle a été coupée (les pièces coupées dedans repartent aussi)', 'Glues the piece back onto what it was cut from (pieces cut from it go too)')}">${tr('Annuler cette coupe', 'Undo this cut')}</button>`;
+  }
+  {
+    const side = $('cutSideBody');
+    const sync = () => {
+      const op = cutOp(byId(S.edit?.id));
+      if (!op) return;
+      const go = $('editPinGo');
+      if (go) go.disabled = samePin(S.edit.pin, pinOfOp(op));
+      editPinViz();
+    };
+    side.addEventListener('input', e => {
+      const k = e.target.dataset?.ep;
+      if (!k || !S.edit) return;
+      if (k === 'on') { S.edit.pin.on = e.target.checked; side.querySelector('.pinedit .pinset').hidden = !S.edit.pin.on; }
+      else { S.edit.pin[k] = +e.target.value; const o = side.querySelector(`[data-epo="${k}"]`); if (o) o.textContent = `${S.edit.pin[k]} mm`; }
+      sync();
+    });
+    side.addEventListener('pointerover', e => { if (S.edit && !S.edit.look && e.target.closest('.pinedit')) { S.edit.look = true; editPinViz(); } });
+    side.addEventListener('pointerout', e => { if (S.edit?.look && e.target.closest('.pinedit') && !e.relatedTarget?.closest?.('.pinedit')) { S.edit.look = false; editPinViz(); } });
+    side.addEventListener('click', e => {
+      const b = e.target.closest('[data-eps], #editPinGo, #cutReset');
+      if (!b || !S.session) return;
+      if (b.dataset.eps && S.edit) {
+        S.edit.pin[b.dataset.eps] = b.dataset.v;
+        b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+        sync();
+      } else if (b.id === 'editPinGo' && S.edit) editCut(S.edit.id, S.edit.pin);
+      else if (b.id === 'cutReset' && S.sel) resetCut(S.sel);
+    });
   }
 
   // Dash des pièces (en bas).
@@ -894,13 +1084,14 @@ export function createPrintModes(ctx) {
   $('cutFlip').addEventListener('click', () => { if (!S.plane) return; S.plane.n.negate(); planeVisual(true); });
   $('cutGo').addEventListener('click', doCut);
   $('cutCancel').addEventListener('click', clearPlane);
-  $('pinOn').addEventListener('change', e => { S.pin.on = e.target.checked; keepPin(); renderLeft(); });
-  for (const k of ['d', 'len', 'clear']) $('pin_' + k).addEventListener('input', e => { S.pin[k] = +e.target.value; $('pin_' + k + 'Out').textContent = `${S.pin[k]} mm`; keepPin(); });
+  const pinChanged = () => { keepPin(); if (S.plane && S.pin.on && !S.plane.pole) planeVisual(true); else planePinViz(); };
+  $('pinOn').addEventListener('change', e => { S.pin.on = e.target.checked; renderLeft(); pinChanged(); });
+  for (const k of ['d', 'len', 'clear']) $('pin_' + k).addEventListener('input', e => { S.pin[k] = +e.target.value; $('pin_' + k + 'Out').textContent = `${S.pin[k]} mm`; pinChanged(); });
   document.addEventListener('click', e => {
     const b = e.target.closest('[data-pinshape], [data-pinmale], [data-ctool], #cutReconvert, #cutFocus, #cutDel, [data-solo], #cutToExport');
     if (!b || !S.mode) return;
-    if (b.dataset.pinshape) { S.pin.shape = b.dataset.pinshape; keepPin(); renderLeft(); }
-    else if (b.dataset.pinmale) { S.pin.male = b.dataset.pinmale; keepPin(); renderLeft(); }
+    if (b.dataset.pinshape) { S.pin.shape = b.dataset.pinshape; renderLeft(); pinChanged(); }
+    else if (b.dataset.pinmale) { S.pin.male = b.dataset.pinmale; renderLeft(); pinChanged(); }
     else if (b.dataset.ctool) setTool(b.dataset.ctool);
     else if (b.id === 'cutReconvert') reconvert();
     else if (b.id === 'cutToExport') ctx.setMode('export');
@@ -942,7 +1133,7 @@ export function createPrintModes(ctx) {
       if (!ok) { leave(); ctx.setMode('build'); return; }
     }
     root.visible = true;
-    if (mode === 'export') { clearPlane(); S.hover = null; showPreview(null); outlines(); exp.enter(); } else { exp.leave(); for (const p of pieces()) placeGroup(p, 1); }
+    if (mode === 'export') { clearPlane(); hidePinViz(); S.hover = null; showPreview(null); outlines(); exp.enter(); } else { exp.leave(); for (const p of pieces()) placeGroup(p, 1); }
     syncScene();
     renderAll();
     // Export : vue plongeante sur le plateau ; retour au Cutter : vue de face de trois quarts
@@ -951,6 +1142,7 @@ export function createPrintModes(ctx) {
   function leave() {
     if (!S.mode) return;
     clearPlane();
+    hidePinViz();
     exp.leave();
     setHover(null);
     S.mode = null;

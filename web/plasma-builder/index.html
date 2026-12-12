@@ -124,6 +124,7 @@
                   <label>Longueur <output id="pin_lenOut"></output><input type="range" id="pin_len" min="0.6" max="5" step="0.1"></label>
                   <label>Jeu <output id="pin_clearOut"></output><input type="range" id="pin_clear" min="0" max="0.4" step="0.05"></label>
                   <div class="seg" role="group" aria-label="Côté du tenon"><button type="button" data-pinmale="cut" title="Le tenon dépasse de la pièce coupée, le logement est dans le reste">Tenon sur la pièce</button><button type="button" data-pinmale="rest" title="Le tenon dépasse du reste, le logement est dans la pièce coupée">Tenon sur le reste</button></div>
+                  <p class="cutinfo" id="cutPinInfo" hidden></p>
                 </div>
                 <div class="pm-row"><button type="button" class="primary" id="cutGo">Couper (Entrée)</button><button type="button" id="cutCancel">Annuler (Échap)</button></div>
               </div>
@@ -258,9 +259,17 @@
               <div class="dirrow"><span id="expDirName" class="dirname" data-noi18n></span><button type="button" id="expDirBtn" class="small-btn">Choisir…</button></div>
               <label class="check"><input type="checkbox" id="expSub">Sous-dossier au nom du projet</label>
               <label class="pname">Nom des fichiers<input type="text" id="expPrefix" spellcheck="false" data-noi18n></label>
-              <h3>Décimation</h3>
-              <label>Triangles gardés <output id="expRatioOut"></output><input type="range" id="expRatio" min="5" max="100" step="1"></label>
-              <p class="muted small">Les faces de coupe et les tenons restent intacts.</p>
+              <div class="deccard" id="decCard">
+                <div class="dec-head"><b>Décimation</b><span class="dec-state" id="decState"></span></div>
+                <label>Triangles gardés <output id="expRatioOut"></output><input type="range" id="expRatio" min="5" max="100" step="1"></label>
+                <p class="muted small">Les faces de coupe et les tenons restent intacts.</p>
+                <button type="button" class="wide primary-soft" id="decGo">Calculer la décimation</button>
+                <div class="decview" id="decView">
+                  <div class="seg" role="group" aria-label="Comparer avant et après"><button type="button" data-decview="before" title="Maillage d'origine (touche D maintenue : bascule)">Avant</button><button type="button" data-decview="after" title="Maillage décimé (touche D maintenue : bascule)">Après</button></div>
+                  <label class="check"><input type="checkbox" id="decWire">Fil de fer</label>
+                </div>
+                <p class="decstat" id="decStat"></p>
+              </div>
               <h3>Orientation</h3>
               <div class="seg" role="group" aria-label="Orientation"><button type="button" data-eopt="orient" data-v="figure">Comme la figurine</button><button type="button" data-eopt="orient" data-v="cut">Coupe sur le plateau</button></div>
               <h3>Format</h3>

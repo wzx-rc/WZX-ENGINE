@@ -84,6 +84,63 @@ export function createExportMode(api) {
   const footCache = new WeakMap();
   const canPickDir = typeof window.showDirectoryPicker === 'function';
 
+  // Décimation : calculée à la demande (« Calculer »), comparée avant / après dans la vue, réutilisée à l'export.
+  const dec = { ratio: null, geo: new Map(), view: 'after', wire: false, busy: false, hold: false };
+  const wireMat = new THREE.MeshBasicMaterial({ color: 0x15171b, wireframe: true, transparent: true, opacity: 0.6 });
+  const wires = new Map();        // mesh -> sa surcouche fil de fer
+  const decOf = p => { const e = dec.geo.get(p.id); return e && e.piece === p && dec.ratio != null ? e : null; };
+  const decFresh = () => dec.ratio != null && Math.abs(dec.ratio - opt.ratio) < 1e-6;
+  function applyView() {
+    const after = active && (dec.view === 'after') !== dec.hold;
+    for (const p of pieces()) {
+      const g = objs.get(p.id);
+      if (!g) continue;
+      const e = active ? decOf(p) : null;
+      if (e && !e.mesh) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(e.pos, 3));
+        geo.setIndex(new THREE.BufferAttribute(e.idx, 1));
+        geo.computeVertexNormals();
+        e.mesh = new THREE.Mesh(geo, ctx.vp.material(p.chunks[0]?.mat || 'skin'));
+        e.mesh.castShadow = e.mesh.receiveShadow = true;
+        e.mesh.userData.dec = true;
+      }
+      if (e && e.mesh.parent !== g) g.add(e.mesh);
+      const showDec = !!e && after;
+      for (const m of g.children) {
+        if (!m.isMesh || m.userData.wire) continue;
+        const vis = m.userData.dec ? showDec : !showDec;
+        m.visible = vis;
+        let w = wires.get(m);
+        if (dec.wire && active && vis && !w) { w = new THREE.Mesh(m.geometry, wireMat); w.userData = { wire: true, helper: true }; w.renderOrder = 5; m.add(w); wires.set(m, w); }
+        if (w) w.visible = dec.wire && active && vis;
+      }
+    }
+  }
+  function dropDec() {
+    for (const e of dec.geo.values()) { e.mesh?.removeFromParent(); e.mesh?.geometry.dispose(); }
+    dec.geo.clear(); dec.ratio = null;
+  }
+  async function computeDec() {
+    if (dec.busy || busy) return;
+    const list = pieces();
+    if (opt.ratio >= 0.999) { dropDec(); applyView(); render(); return; }
+    dec.busy = true;
+    const btn = $('decGo');
+    try {
+      dropDec();
+      for (let i = 0; i < list.length; i++) {
+        btn.textContent = tr(`Calcul… ${i + 1} / ${list.length}`, `Computing… ${i + 1} / ${list.length}`);
+        await new Promise(r => setTimeout(r, 0));
+        const p = list[i], g = await exportGeometry(p, opt.ratio);
+        dec.geo.set(p.id, { piece: p, pos: g.pos, idx: g.idx, tris: g.idx.length / 3 });
+      }
+      dec.ratio = opt.ratio; dec.view = 'after';
+      ctx.toast(tr('Décimation calculée : compare Avant / Après, active le fil de fer', 'Decimation computed: compare Before / After, turn on wireframe'));
+    } catch (err) { console.error(err); ctx.toast(tr('Décimation impossible : ', 'Decimation failed: ') + (err.message || err)); }
+    finally { dec.busy = false; applyView(); render(); }
+  }
+
   const excluded = p => !!S.session.exclude?.has(p.id);
   const upm = () => S.session.upm;
   const prefix = () => opt.prefix || ctx.projectName();
@@ -155,7 +212,7 @@ export function createExportMode(api) {
   }
 
   // ------------------------------------------------------------------ panneaux
-  function estTris(p) { return Math.round(tris(p) * (opt.ratio >= 0.999 ? 1 : opt.ratio)); }
+  function estTris(p) { const e = decFresh() && decOf(p); return e ? e.tris : Math.round(tris(p) * (opt.ratio >= 0.999 ? 1 : opt.ratio)); }
   function render() {
     if (!active || !S.session) return;
     const list = pieces(), on = list.filter(p => !excluded(p));
@@ -164,7 +221,7 @@ export function createExportMode(api) {
       return `<li class="${p.id === S.sel ? 'sel' : ''}${excluded(p) ? ' off' : ''}" data-epiece="${p.id}">
         <label class="echk" title="${tr('Exporter cette pièce', 'Export this piece')}"><input type="checkbox" data-incl="${p.id}" ${excluded(p) ? '' : 'checked'}></label>
         <span class="ethumb">${url ? `<img src="${url}" alt="">` : ''}</span>
-        <span class="einfo"><b data-noi18n>${esc(p.name)}</b><small>${sz.map(v => v.toFixed(1)).join(' × ')} mm · ${nf(estTris(p))} tris</small><small class="efile" data-noi18n>${esc(fileName(p))}</small></span></li>`;
+        <span class="einfo"><b data-noi18n>${esc(p.name)}</b><small>${sz.map(v => v.toFixed(1)).join(' × ')} mm · ${opt.ratio < 0.999 ? `${nf(tris(p))} → ` : ''}${nf(estTris(p))} tris</small><small class="efile" data-noi18n>${esc(fileName(p))}</small></span></li>`;
     }).join('');
     const t = on.reduce((s, p) => s + estTris(p), 0);
     const nFiles = opt.files === 'each' ? on.length : (on.length ? 1 : 0);
@@ -176,12 +233,31 @@ export function createExportMode(api) {
     if (document.activeElement !== $('expPrefix')) $('expPrefix').value = prefix();
     $('expRatio').value = Math.round(opt.ratio * 100);
     $('expRatioOut').textContent = opt.ratio >= 0.999 ? tr('aucune', 'none') : `${Math.round(opt.ratio * 100)} %`;
+    renderDec(list);
     $('expDirName').textContent = dir ? dir.name + (opt.sub ? '\\' + safe(prefix()) : '') : (canPickDir ? tr('Aucun dossier choisi : ZIP téléchargé', 'No folder chosen: ZIP download') : tr('ZIP téléchargé (dossiers non disponibles ici)', 'ZIP download (folders not available here)'));
     $('expDirBtn').hidden = !canPickDir;
     $('expGo').disabled = !on.length || busy;
     const ps = plate.userData.size;
     $('expPlate').textContent = ps ? tr(`Plateau : ${ps[0].toFixed(0)} × ${ps[1].toFixed(0)} mm`, `Plate: ${ps[0].toFixed(0)} × ${ps[1].toFixed(0)} mm`) : '';
     for (const p of list) { const g = objs.get(p.id); if (g) g.visible = !excluded(p); }
+    applyView();
+  }
+  function renderDec(list) {
+    const none = opt.ratio >= 0.999, has = dec.ratio != null, fresh = decFresh();
+    const st = $('decState'), btn = $('decGo');
+    st.className = 'dec-state ' + (none ? '' : fresh ? 'ok' : has ? 'warn' : '');
+    st.textContent = none ? tr('désactivée', 'off') : fresh ? tr('calculée', 'computed') : has ? tr('réglage changé', 'setting changed') : tr('à calculer', 'not computed');
+    $('decCard').classList.toggle('on', !none);
+    if (!dec.busy) { btn.textContent = has && !fresh ? tr(`Recalculer à ${Math.round(opt.ratio * 100)} %`, `Recompute at ${Math.round(opt.ratio * 100)} %`) : tr('Calculer la décimation', 'Compute the decimation'); }
+    btn.disabled = none || dec.busy || fresh;
+    $('decView').hidden = !has;
+    document.querySelectorAll('[data-decview]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.decview === dec.view)));
+    $('decWire').checked = dec.wire;
+    if (has) {
+      let a = 0, b = 0;
+      for (const p of list) { const e = decOf(p); if (e) { a += tris(p); b += e.tris; } }
+      $('decStat').innerHTML = tr(`<b>${nf(a)}</b> → <b>${nf(b)}</b> triangles (${Math.round(dec.ratio * 100)} %)${fresh ? '' : ' · ancien réglage'}`, `<b>${nf(a)}</b> → <b>${nf(b)}</b> triangles (${Math.round(dec.ratio * 100)} %)${fresh ? '' : ' · previous setting'}`);
+    } else $('decStat').textContent = none ? '' : tr('Calcule pour voir le résultat dans la vue avant d\'exporter.', 'Compute to see the result in the view before exporting.');
   }
   function fileName(p) {
     if (opt.files === 'merged') return safe(prefix()) + '.stl';
@@ -216,7 +292,8 @@ export function createExportMode(api) {
         const p = list[i];
         step(i, list.length + 1, tr(`Prépare « ${p.name} »…`, `Preparing "${p.name}"…`));
         await new Promise(r => setTimeout(r, 0));
-        const { pos, idx } = await exportGeometry(p, opt.ratio);
+        const e = decFresh() && decOf(p);
+        const { pos, idx } = e ? e : await exportGeometry(p, opt.ratio);
         const pl = place.get(p), q = pl?.q || new THREE.Quaternion(), at = pl?.at || new THREE.Vector3();
         // pose sur le plateau (Y haut), puis mm et Z vers le haut : (x, y, z) -> (x, -z, y)
         const out = new Float32Array(pos.length), v = new THREE.Vector3();
@@ -296,10 +373,16 @@ export function createExportMode(api) {
   $('expSub').addEventListener('change', e => { opt.sub = e.target.checked; keep(); render(); });
   $('expPrefix').addEventListener('input', e => { opt.prefix = e.target.value.trim(); render(); });
   $('expRatio').addEventListener('input', e => { opt.ratio = Math.max(0.05, +e.target.value / 100); keep(); render(); });
+  $('decGo').addEventListener('click', () => computeDec());
+  $('decWire').addEventListener('change', e => { dec.wire = e.target.checked; applyView(); });
+  document.addEventListener('click', e => { const b = e.target.closest('[data-decview]'); if (b && active) { dec.view = b.dataset.decview; applyView(); render(); } });
+  // D maintenue : bascule avant / après le temps de l'appui
+  addEventListener('keydown', e => { if (!active || e.repeat || e.key.toLowerCase() !== 'd' || e.target.closest?.('input, textarea') || dec.ratio == null) return; dec.hold = true; applyView(); });
+  addEventListener('keyup', e => { if (e.key.toLowerCase() === 'd' && dec.hold) { dec.hold = false; applyView(); } });
 
   return {
     enter() { active = true; if (!plate.parent) root.add(plate); layout(); render(); },
-    leave() { active = false; plate.removeFromParent(); for (const g of objs.values()) g.visible = true; },
+    leave() { active = false; dec.hold = false; plate.removeFromParent(); applyView(); for (const g of objs.values()) g.visible = true; },
     layout() { if (active) { layout(); render(); } },
     render, thumb,
     update() { /* plateau immobile */ },

@@ -258,6 +258,7 @@
     'Comme la figurine': 'As on the figure', 'Coupe sur le plateau': 'Cut face on the plate', 'STL binaire': 'Binary STL',
     'Exporter les STL': 'Export the STLs',
     'Survol : d\'où vient la pièce · double-clic : cadrer · clic droit : menu': 'Hover: where the piece comes from · double-click: frame · right click: menu',
+    'Calculer la décimation': 'Compute the decimation', 'Avant': 'Before', 'Après': 'After', 'Fil de fer': 'Wireframe', 'Comparer avant et après': 'Compare before and after', 'Maillage d\'origine (touche D maintenue : bascule)': 'Original mesh (hold D to toggle)', 'Maillage décimé (touche D maintenue : bascule)': 'Decimated mesh (hold D to toggle)',
   };
 
   // Textes qui commencent par une partie fixe suivie d'une valeur (erreur, nom…) : la partie fixe est traduite.
