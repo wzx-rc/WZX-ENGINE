@@ -71,4 +71,21 @@ global proc shelf_PlasmaOrks () {
         -sourceType "python"
         -commandRepeatable 1
         -flat 1
+    ;    shelfButton
+        -enableCommandRepeat 1
+        -enable 1
+        -width 35
+        -height 34
+        -manage 1
+        -visible 1
+        -annotation "Ork Morph : slider CLASSIC <-> BRUTE (blendShapes + os + controleurs)"
+        -label "OrkMorph"
+        -imageOverlayLabel ""
+        -image "C:/Users/wzx/Documents/maya/2027/scripts/OrkMorph/shelf_morph.png"
+        -image1 "C:/Users/wzx/Documents/maya/2027/scripts/OrkMorph/shelf_morph.png"
+        -style "iconOnly"
+        -command "import OrkMorph; OrkMorph.show()"
+        -sourceType "python"
+        -commandRepeatable 1
+        -flat 1
     ;}

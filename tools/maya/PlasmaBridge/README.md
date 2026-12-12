@@ -8,7 +8,7 @@ Passerelle Maya 2027 → Importer de Plasma Orks Builder. Copie de référence ;
 - `PlasmaBridge/ui.py` : fenêtre Plasma Bridge (PySide6) + `quick_send()`.
 - `PlasmaBridge/cli.py` : conversion d'une scène .ma / .mb sans ouvrir Maya (mayapy).
 - `PlasmaBridge/icons/` : icônes de l'étagère et de la fenêtre.
-- `shelf/shelf_PlasmaOrks.mel` : étagère « PlasmaOrks » (Plasma Bridge, Envoi rapide, PLUG grip, Ouvrir l'app).
+- `shelf/shelf_PlasmaOrks.mel` : étagère « PlasmaOrks » (Plasma Bridge, Envoi rapide, PLUG grip, Ouvrir l'app, OrkMorph).
 
 ## Installation
 1. Copier `PlasmaBridge/` dans `Documents\maya\2027\scripts\`.

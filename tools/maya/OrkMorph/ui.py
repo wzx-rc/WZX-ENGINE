@@ -5,7 +5,8 @@ from . import build_rig
 
 WIN = 'OrkMorphUI'
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'morph_data.json')
-ICON_LABEL = 'Morph'
+ICON = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'shelf_morph.png').replace('\\', '/')
+ANN = 'Ork Morph : slider CLASSIC <-> BRUTE (blendShapes + os + controleurs)'
 
 
 def morph_plug():
@@ -82,18 +83,24 @@ def show():
 
 
 def install_shelf(shelf='PlasmaOrks'):
-    """Ajoute un bouton « Morph » sur l'étagère (créée si absente). Ne touche à aucun autre bouton."""
+    """Bouton « OrkMorph » sur l'étagère PlasmaOrks (créée si absente), puis sauvegarde de CETTE étagère
+    dans prefs/shelves pour qu'elle revienne au prochain lancement de Maya. Ne touche à aucun autre bouton."""
     import maya.mel as mel
     top = mel.eval('$t = $gShelfTopLevel')
     if not cmds.shelfLayout(shelf, exists=True):
         mel.eval('addNewShelfTab "%s"' % shelf)
-    for b in cmds.shelfLayout(shelf, q=True, ca=True) or []:
-        if cmds.objectTypeUI(b) == 'shelfButton' and cmds.shelfButton(b, q=True, l=True) == 'OrkMorph':
-            return b
-    b = cmds.shelfButton(p=top + '|' + shelf, l='OrkMorph', iol=ICON_LABEL, i='blendShape.png', ann='Ork Morph : slider CLASSIC <-> BRUTE',
-                         c='import OrkMorph; OrkMorph.show()', stp='python')
+    icon = ICON if os.path.isfile(ICON) else 'blendShape.png'
+    b = None
+    for c in cmds.shelfLayout(shelf, q=True, ca=True) or []:
+        if cmds.objectTypeUI(c) == 'shelfButton' and cmds.shelfButton(c, q=True, l=True) == 'OrkMorph':
+            b = c
+            cmds.shelfButton(b, e=True, i=icon, i1=icon, iol='', st='iconOnly')
+    if b is None:
+        b = cmds.shelfButton(p=top + '|' + shelf, l='OrkMorph', i=icon, i1=icon, st='iconOnly', ann=ANN,
+                             c='import OrkMorph; OrkMorph.show()', stp='python')
     try:
-        mel.eval('saveAllShelves "%s"' % top)
-    except Exception:
-        pass
+        path = os.path.join(cmds.internalVar(ush=True), 'shelf_' + shelf)
+        mel.eval('saveShelf "%s" "%s"' % (shelf, path.replace('\\', '/')))
+    except Exception as e:
+        cmds.warning('OrkMorph : étagère non sauvegardée (%s)' % e)
     return b
