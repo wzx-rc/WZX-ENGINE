@@ -1175,16 +1175,26 @@ export function createPrintModes(ctx) {
     if (!S.mode || !S.session) return;
     const now = performance.now(), t = now / 1000;
     if (S.mode === 'cut') {
+      // Une pièce coupée reste sur l'axe de sa coupe (la normale du plan, l'axe du tenon) : elle s'écarte de sa
+      // pièce mère le long de cette droite et « respire » doucement sur la même droite, sans tourner.
+      const at = new Map();
+      const posOf = p => {
+        if (at.has(p.id)) return at.get(p.id);
+        const par = byId(p.parent), F = floatOf(p), base = par ? floatOf(par) : new THREE.Vector3();
+        let k = 1;
+        if (p.born) { const a = Math.min(1, (now - p.born) / 750); k = a >= 1 ? 1 : 1 + 2.2 * (a - 1) ** 3 + 1.2 * (a - 1) ** 2; if (a >= 1) p.born = 0; }
+        const g = objs.get(p.id), ph = g?.userData.phase || 0;
+        const off = F.clone().sub(base).multiplyScalar(k * (1 + (p.cut ? 0.06 * Math.sin(t * 1.3 + ph) : 0)));
+        const v = (par && par.float ? posOf(par) : base.clone()).add(off);
+        if (!p.cut && p.float) v.y += Math.sin(t * 1.3 + ph) * S.session.height * 0.004;
+        at.set(p.id, v);
+        return v;
+      };
       for (const p of pieces()) {
         const g = objs.get(p.id);
         if (!g || !p.float) continue;
-        const F = floatOf(p);
-        let k = 1;
-        if (p.born) { const a = Math.min(1, (now - p.born) / 750); k = a >= 1 ? 1 : 1 + 2.2 * (a - 1) ** 3 + 1.2 * (a - 1) ** 2; if (a >= 1) p.born = 0; }
-        const par = byId(p.parent), base = par ? floatOf(par) : new THREE.Vector3();
-        g.position.copy(base).lerp(F, k);
-        g.position.y += Math.sin(t * 1.3 + g.userData.phase) * S.session.height * 0.004;
-        g.rotation.y = Math.sin(t * 0.6 + g.userData.phase) * 0.05;
+        g.position.copy(posOf(p));
+        g.rotation.set(0, 0, 0);
       }
       // aperçu : la pièce fantôme fait l'aller-retour entre sa place de flottaison et son emplacement
       if (preview.g && preview.piece) {
