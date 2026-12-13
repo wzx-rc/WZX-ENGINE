@@ -249,7 +249,7 @@
     'Le tenon dépasse du reste, le logement est dans la pièce coupée': 'The pin sticks out of the rest, the socket is in the cut piece',
     'Tenon sur la pièce': 'Pin on the piece', 'Tenon sur le reste': 'Pin on the rest', 'Couper (Entrée)': 'Cut (Enter)', 'Annuler (Échap)': 'Cancel (Esc)',
     'Clic droit sur un élément de la figurine : pièce seule (copie, ex. l\'arme sans les mains), retirer, couper ici.': 'Right click an element of the figure: single piece (a copy, e.g. the weapon without the hands), remove, cut here.',
-    '3 · Passer à l\'export': '3 · Go to export', 'Pièces à exporter': 'Pieces to export', 'Retour au Cutter': 'Back to the Cutter',
+    '3 · Passer à l\'export': '3 · Go to export', 'Pièces à exporter': 'Pieces to export', 'Retour au Cutter': 'Back to the Cutter', 'Ranger': 'Arrange', 'Range toutes les pièces automatiquement sur le plateau': 'Arranges all pieces on the plate automatically', 'Glisse une pièce dans la vue pour la déplacer sur le plateau, Maj + glisser pour la tourner. Alt + glisser : caméra.': 'Drag a piece in the view to move it on the plate, Shift + drag to turn it. Alt + drag: camera.',
     'Décoche une pièce pour ne pas l\'exporter. Les noms viennent du Dash (clic droit : renommer).': 'Untick a piece to skip it. Names come from the Dash (right click: rename).',
     'Coupe libre (C) : clic sur la figurine': 'Free cut (C): click on the figure', 'Déplacer le plan (W)': 'Move the plane (W)',
     'Tourner le plan (E)': 'Rotate the plane (E)', 'Pièce': 'Piece', 'Un STL par pièce': 'One STL per piece', 'Tout dans un STL': 'All in one STL',

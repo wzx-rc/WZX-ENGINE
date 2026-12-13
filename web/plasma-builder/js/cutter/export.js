@@ -79,6 +79,7 @@ export function createExportMode(api) {
   let dir = null;                 // dossier choisi (FileSystemDirectoryHandle), pour cette session
   let active = false, busy = false;
   const place = new Map();        // piece -> { q, at (position du groupe), size (mm) }
+  const user = new Map();         // piece id -> { rot (Quaternion en plus de l'orientation), x, z (centre au sol) } : posée à la main
   const plate = new THREE.Group();
   plate.userData.helper = true;
   const footCache = new WeakMap();
@@ -176,13 +177,55 @@ export function createExportMode(api) {
       x += it.w + gap; rowD = Math.max(rowD, it.d); maxX = Math.max(maxX, x - gap);
     }
     const W = maxX, D = z + rowD;
+    for (const k of [...user.keys()]) if (!byId(k)) user.delete(k);
     for (const it of items) {
+      const u = user.get(it.p.id);
+      if (u) { placeUser(it.p); continue; }
       const at = new THREE.Vector3(it.x - W / 2 - it.b.min.x, -it.b.min.y, it.z - D / 2 - it.b.min.z);
-      place.set(it.p, { q: it.q, at, size: [it.w, it.b.max.y - it.b.min.y, it.d].map(v => v / upm()) });
-      const g = objs.get(it.p.id);
-      if (g) { g.quaternion.copy(it.q); g.position.copy(at); }
+      setPlace(it.p, it.q, it.b, at);
     }
-    buildPlate(W + gap * 3, D + gap * 3);
+    fitPlate();
+  }
+  function setPlace(p, q, b, at) {
+    place.set(p, { q, at, size: [b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z].map(v => v / upm()) });
+    const g = objs.get(p.id);
+    if (g) { g.quaternion.copy(q); g.position.copy(at); }
+  }
+  // pièce posée à la main : orientation choisie, posée au sol, centrée sur (x, z)
+  function placeUser(p) {
+    const u = user.get(p.id), q = u.rot.clone().multiply(quatOf(p)), b = footprint(p, q);
+    setPlace(p, q, b, new THREE.Vector3(u.x - (b.min.x + b.max.x) / 2, -b.min.y, u.z - (b.min.z + b.max.z) / 2));
+  }
+  // centre au sol d'une pièce telle qu'elle est posée
+  function centerOf(p) {
+    const pl = place.get(p), b = footprint(p, pl.q);
+    return new THREE.Vector2(pl.at.x + (b.min.x + b.max.x) / 2, pl.at.z + (b.min.z + b.max.z) / 2);
+  }
+  function userOf(p) {
+    let u = user.get(p.id);
+    if (!u) { const c = centerOf(p); u = { rot: new THREE.Quaternion(), x: c.x, y: 0, z: c.y }; user.set(p.id, u); }
+    return u;
+  }
+  // le plateau couvre toutes les pièces (marge 6 mm)
+  function fitPlate() {
+    const bb = new THREE.Box3();
+    for (const p of pieces()) { const pl = place.get(p); if (pl) bb.union(footprint(p, pl.q).clone().translate(pl.at)); }
+    if (bb.isEmpty()) return;
+    const m = 6 * upm();
+    buildPlate(bb.max.x - bb.min.x + m, bb.max.z - bb.min.z + m);
+    plate.position.set((bb.min.x + bb.max.x) / 2, 0, (bb.min.z + bb.max.z) / 2);
+  }
+  // tourner (axe vertical) ou basculer (axe X de la vue) une pièce posée
+  function turn(p, axis, deg) {
+    const u = userOf(p);
+    u.rot.premultiply(new THREE.Quaternion().setFromAxisAngle(axis, THREE.MathUtils.degToRad(deg)));
+    placeUser(p); fitPlate(); render();
+  }
+  function tipAxis() {
+    // axe horizontal le plus proche de la droite de l'écran : la pièce bascule « vers » la caméra
+    const r = new THREE.Vector3(1, 0, 0).applyQuaternion(ctx.vp.camera.quaternion);
+    r.y = 0;
+    return Math.abs(r.x) > Math.abs(r.z) ? new THREE.Vector3(Math.sign(r.x) || 1, 0, 0) : new THREE.Vector3(0, 0, Math.sign(r.z) || 1);
   }
   function buildPlate(W, D) {
     plate.clear();
@@ -221,7 +264,13 @@ export function createExportMode(api) {
       return `<li class="${p.id === S.sel ? 'sel' : ''}${excluded(p) ? ' off' : ''}" data-epiece="${p.id}">
         <label class="echk" title="${tr('Exporter cette pièce', 'Export this piece')}"><input type="checkbox" data-incl="${p.id}" ${excluded(p) ? '' : 'checked'}></label>
         <span class="ethumb">${url ? `<img src="${url}" alt="">` : ''}</span>
-        <span class="einfo"><b data-noi18n>${esc(p.name)}</b><small>${sz.map(v => v.toFixed(1)).join(' × ')} mm · ${opt.ratio < 0.999 ? `${nf(tris(p))} → ` : ''}${nf(estTris(p))} tris</small><small class="efile" data-noi18n>${esc(fileName(p))}</small></span></li>`;
+        <span class="einfo"><b data-noi18n>${esc(p.name)}</b><small>${sz.map(v => v.toFixed(1)).join(' × ')} mm · ${opt.ratio < 0.999 ? `${nf(tris(p))} → ` : ''}${nf(estTris(p))} tris</small><small class="efile" data-noi18n>${esc(fileName(p))}</small></span>
+        ${p.id === S.sel ? `<span class="etools">
+          <button type="button" class="small-btn" data-eturn="yaw" data-deg="45" title="${tr('Tourner de 45° (Maj + glisser dans la vue : rotation libre)', 'Turn by 45° (Shift + drag in the view: free rotation)')}">↺ 45°</button>
+          <button type="button" class="small-btn" data-eturn="yaw" data-deg="-45" title="${tr('Tourner de −45°', 'Turn by −45°')}">↻ 45°</button>
+          <button type="button" class="small-btn" data-eturn="tip" data-deg="90" title="${tr('Basculer d\'un quart de tour (vers la caméra)', 'Tip over by a quarter turn (toward the camera)')}">${tr('Basculer', 'Tip over')}</button>
+          ${user.has(p.id) ? `<button type="button" class="small-btn" data-eturn="reset" title="${tr('Revenir à l\'orientation et à la place automatiques', 'Back to the automatic orientation and place')}">${tr('Auto', 'Auto')}</button>` : ''}
+        </span>` : ''}</li>`;
     }).join('');
     const t = on.reduce((s, p) => s + estTris(p), 0);
     const nFiles = opt.files === 'each' ? on.length : (on.length ? 1 : 0);
@@ -239,6 +288,7 @@ export function createExportMode(api) {
     $('expGo').disabled = !on.length || busy;
     const ps = plate.userData.size;
     $('expPlate').textContent = ps ? tr(`Plateau : ${ps[0].toFixed(0)} × ${ps[1].toFixed(0)} mm`, `Plate: ${ps[0].toFixed(0)} × ${ps[1].toFixed(0)} mm`) : '';
+    $('expArrange').hidden = !user.size;
     for (const p of list) { const g = objs.get(p.id); if (g) g.visible = !excluded(p); }
     applyView();
   }
@@ -356,7 +406,7 @@ export function createExportMode(api) {
     if (!active) return;
     const b = e.target.closest('[data-eopt], #expDirBtn, #expGo, #expBack');
     if (!b) return;
-    if (b.dataset.eopt) { opt[b.dataset.eopt] = b.dataset.v; keep(); if (b.dataset.eopt === 'orient') layout(); render(); }
+    if (b.dataset.eopt) { opt[b.dataset.eopt] = b.dataset.v; keep(); if (b.dataset.eopt === 'orient') { user.clear(); layout(); } render(); }
     else if (b.id === 'expDirBtn') {
       try { dir = await window.showDirectoryPicker({ id: 'plasma-stl', mode: 'readwrite' }); } catch (err) { if (err?.name !== 'AbortError') ctx.toast(tr('Dossier non disponible : ', 'Folder not available: ') + err.message); }
       render();
@@ -365,11 +415,79 @@ export function createExportMode(api) {
   });
   $('expList').addEventListener('change', e => { const c = e.target.closest('[data-incl]'); if (c) toggleExclude(c.dataset.incl); });
   $('expList').addEventListener('click', e => {
+    const t = e.target.closest('[data-eturn]');
+    if (t) {
+      const p = byId(S.sel);
+      if (!p) return;
+      if (t.dataset.eturn === 'reset') { user.delete(p.id); layout(); render(); return; }
+      turn(p, t.dataset.eturn === 'yaw' ? new THREE.Vector3(0, 1, 0) : tipAxis(), +t.dataset.deg);
+      return;
+    }
     const li = e.target.closest('[data-epiece]');
     if (!li || e.target.closest('.echk')) return;
     S.sel = li.dataset.epiece === S.sel ? null : li.dataset.epiece;
     outlines(); renderDash(); render();
   });
+  $('expArrange').addEventListener('click', () => { user.clear(); layout(); render(); });
+
+  // Glisser une pièce sur le plateau (Maj : la tourner). Alt reste la navigation.
+  const canvas = ctx.vp.canvas, ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+  const ground = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  let drag = null;
+  function rayAt(e) {
+    const r = canvas.getBoundingClientRect();
+    ndc.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
+    ray.setFromCamera(ndc, ctx.vp.camera);
+    return ray;
+  }
+  function groundAt(e) {
+    const r = rayAt(e).ray.clone();
+    root.updateMatrixWorld();
+    r.applyMatrix4(root.matrixWorld.clone().invert());
+    return r.intersectPlane(ground, new THREE.Vector3());
+  }
+  canvas.addEventListener('pointerdown', e => {
+    if (!active || busy || dec.busy || e.button !== 0 || ctx.vp.navBlocks(e) || ctx.vp.gizmo?.dragging) return;
+    const meshes = [];
+    for (const p of pieces()) { const g = objs.get(p.id); if (g?.visible) g.traverse(m => { if (m.isMesh && m.visible && !m.userData.wire) meshes.push(m); }); }
+    const h = rayAt(e).intersectObjects(meshes, false)[0];
+    let o = h?.object, pid = null;
+    while (o && !pid) { for (const [id, g] of objs) if (g === o) pid = id; o = o.parent; }
+    const p = byId(pid), at = p && groundAt(e);
+    if (!p || !at || !place.get(p)) return;
+    ctx.vp.controls.enabled = false;
+    const c = centerOf(p);
+    drag = { p, rot: e.shiftKey, x0: e.clientX, y0: e.clientY, grab: new THREE.Vector2(c.x - at.x, c.y - at.z), q0: null, moved: false };
+    S.sel = p.id; outlines(); renderDash(); render();
+    canvas.setPointerCapture?.(e.pointerId);
+    canvas.style.cursor = drag.rot ? 'ew-resize' : 'grabbing';
+  }, true);
+  canvas.addEventListener('pointermove', e => {
+    if (!drag) return;
+    if (!drag.moved && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 4) return;
+    const u = userOf(drag.p);
+    if (!drag.q0) drag.q0 = u.rot.clone();
+    if (drag.rot) {
+      const deg = Math.round((e.clientX - drag.x0) * 0.6 / 5) * 5;
+      u.rot.copy(drag.q0).premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), THREE.MathUtils.degToRad(deg)));
+    } else {
+      const at = groundAt(e);
+      if (!at) return;
+      u.x = at.x + drag.grab.x; u.z = at.z + drag.grab.y;
+    }
+    drag.moved = true;
+    placeUser(drag.p);
+  });
+  const endDrag = () => {
+    if (!drag) return;
+    ctx.vp.controls.enabled = true;
+    canvas.style.cursor = '';
+    drag = null;
+    fitPlate(); render();
+  };
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+
   $('expSub').addEventListener('change', e => { opt.sub = e.target.checked; keep(); render(); });
   $('expPrefix').addEventListener('input', e => { opt.prefix = e.target.value.trim(); render(); });
   $('expRatio').addEventListener('input', e => { opt.ratio = Math.max(0.05, +e.target.value / 100); keep(); render(); });
