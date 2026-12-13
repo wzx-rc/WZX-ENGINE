@@ -1038,6 +1038,7 @@ try {
     figure: model.root,
     sources: printSources,
     joints: () => { model.root.updateMatrixWorld(true); return Object.fromEntries(model.bones.map(b => [b.name, b.getWorldPosition(new THREE.Vector3())])); },
+    bones: () => { model.root.updateMatrixWorld(true); return Object.fromEntries(model.bones.map(b => [b.name, b.matrixWorld.clone()])); },
     signature: printSignature,
     setMode: m => { if (m !== ui.mode) setMode(m); },
   });

@@ -207,18 +207,20 @@ export function createPrintModes(ctx) {
       const size = box.getSize(new THREE.Vector3());
       S.session = {
         sig: ctx.signature(), at: Date.now(), cleaned: cleanIt, report, ops: [], hist: [], fut: [], next: 2,
-        upm: 1 / ctx.mmPerUnit(), joints: ctx.joints(), box, height: size.y,
+        upm: 1 / ctx.mmPerUnit(), joints: ctx.joints(), bones: ctx.bones?.() || {}, box, height: size.y,
         base: [{ id: 'p1', name: tr('Figurine', 'Figure'), origin: 'figure', chunks }],
       };
       S.session.pieces = S.session.base.map(p => ({ ...p, chunks: p.chunks.slice() }));
       S.sel = null; S.hover = null;
       for (const c of chunks) displayGeoms(c);
+      let failed = 0;
       if (replay?.length) {
         let k = 0;
         for (const op of replay) {
           progress(4, tr(`Rejoue la préparation : ${++k} / ${replay.length}`, `Replaying the preparation: ${k} / ${replay.length}`)); await tick();
-          const r = apply(op, true);
-          if (!r.ok) console.warn('cutter: op non rejouée', op, r.msg);
+          let r;
+          try { r = apply(op, true, true); } catch (err) { console.error(err); r = { ok: false, msg: err.message }; }
+          if (!r.ok) { failed++; console.warn('cutter: op non rejouée', op, r.msg); }
         }
         S.session.hist = []; S.session.fut = [];
       }
@@ -226,6 +228,9 @@ export function createPrintModes(ctx) {
       closeModal();
       syncScene();
       renderAll();
+      if (replay?.length) ctx.toast(failed
+        ? tr(`${replay.length - failed} / ${replay.length} opérations rejouées : ${failed} n'ont rien trouvé à couper avec la nouvelle figurine`, `${replay.length - failed} / ${replay.length} operations replayed: ${failed} found nothing to cut on the new figure`)
+        : tr(`${replay.length} opération${replay.length > 1 ? 's' : ''} rejouée${replay.length > 1 ? 's' : ''} sur la nouvelle figurine`, `${replay.length} operation${replay.length > 1 ? 's' : ''} replayed on the new figure`));
       return true;
     } catch (err) {
       console.error(err);
@@ -378,13 +383,45 @@ export function createPrintModes(ctx) {
     while (taken.has(`${name} ${k}`)) k++;
     return `${name} ${k}`;
   }
-  function apply(op, silent = false) {
+  // Les coupes sont gardées dans le repère de l'os le plus proche : si la pose, la morphologie ou l'échelle
+  // changent dans le Builder, la coupe suit le membre quand on reconvertit (« Reconvertir et rejouer les coupes »).
+  function boneFor(o) {
+    const J = S.session.joints;
+    let best = null;
+    for (const [a, b] of SEGS) {
+      if (!J[a] || !J[b]) continue;
+      const ab = J[b].clone().sub(J[a]), t = THREE.MathUtils.clamp(o.clone().sub(J[a]).dot(ab) / Math.max(1e-12, ab.lengthSq()), 0, 1);
+      const d = J[a].clone().addScaledVector(ab, t).distanceTo(o);
+      if (!best || d < best.d) best = { d, a };
+    }
+    return best?.a || null;
+  }
+  function toBone(o, n, name) {
+    const M = name && S.session.bones?.[name];
+    if (!M) return {};
+    const inv = M.clone().invert(), f = v => v.toArray().map(x => +x.toFixed(6));
+    return { bone: name, lo: f(o.clone().applyMatrix4(inv)), ln: f(n.clone().transformDirection(inv)), ls: +M.getMaxScaleOnAxis().toFixed(6) };
+  }
+  function resolveCut(op, reposed) {
+    const s = S.session, M = op.bone && op.lo && s.bones?.[op.bone];
+    if (M) return { o: V(op.lo).applyMatrix4(M), n: V(op.ln).transformDirection(M), r: op.r * (op.ls ? M.getMaxScaleOnAxis() / op.ls : 1) };
+    // coupe enregistrée avant le repère d'os : sur une figurine changée, on repart de l'articulation
+    const j = reposed && op.joint && JOINTS.find(x => x.id === op.joint), J = s.joints;
+    if (j && J[j.a] && J[j.b]) {
+      const o = J[j.a].clone().lerp(J[j.b], j.t), n = (j.dir ? J[j.dir[1]].clone().sub(J[j.dir[0]]) : J[j.b].clone().sub(J[j.a])).normalize();
+      return { o, n, r: op.r };
+    }
+    return { o: V(op.o), n: V(op.n).normalize(), r: op.r };
+  }
+  // élément d'une pièce : par sa source (corps, tête, brick…) d'abord, l'index ne tient pas si les briques changent
+  const chunkOf = (piece, op) => { if (!piece) return -1; if (op.src) { const i = piece.chunks.findIndex(c => c.src === op.src); if (i >= 0) return i; } return op.src ? -1 : op.chunk; };
+  function apply(op, silent = false, reposed = false) {
     const s = S.session;
     if (op.t === 'cut') {
       const piece = byId(op.piece);
       if (!piece) return { ok: false, msg: 'piece' };
-      const o = V(op.o), n = V(op.n).normalize();
-      const res = cutPiece(piece.chunks, o, n, { R: op.r, pin: op.pin, upm: s.upm });
+      const { o, n, r: R } = resolveCut(op, reposed);
+      const res = cutPiece(piece.chunks, o, n, { R, pin: op.pin, upm: s.upm });
       if (!res.ok) return { ok: false, msg: 'nothing' };
       let plus = res.plus.slice(), minus = res.minus.slice();
       if (res.loose.length) {
@@ -411,17 +448,18 @@ export function createPrintModes(ctx) {
       if (!silent) snapshot();
       const id = op.id || newId();
       if (op.id) s.next = Math.max(s.next, +op.id.slice(1) + 1);
-      const cutInfo = { o: op.o, n: op.n, loops: res.loops3, pin: res.pin && { c: res.pin.c.toArray(), r: res.pin.r, len: res.pin.len, sides: res.pin.sides, maleOnPlus: res.pin.maleOnPlus }, pole: res.pole && { c: res.pole.c.toArray(), d: res.pole.d }, wantedPin: res.wantedPin, open: res.open };
+      const cutInfo = { o: o.toArray(), n: n.toArray(), loops: res.loops3, pin: res.pin && { c: res.pin.c.toArray(), r: res.pin.r, len: res.pin.len, sides: res.pin.sides, maleOnPlus: res.pin.maleOnPlus }, pole: res.pole && { c: res.pole.c.toArray(), d: res.pole.d }, wantedPin: res.wantedPin, open: res.open };
       const rest = { ...piece, chunks: minus };
       const ext = { id, name: uniqueName(op.name || tr(`Pièce ${id.slice(1)}`, `Piece ${id.slice(1)}`)), origin: 'cut', parent: piece.id, chunks: plus, cut: cutInfo };
       replace(piece.id, [rest, ext]);
       ext.float = floatAlong(ext, piece, n);
       ext.born = performance.now();
-      s.ops.push({ ...op, id });
+      const f = v => v.toArray().map(x => +x.toFixed(6));
+      s.ops.push({ ...op, o: f(o), n: f(n), r: +R.toFixed(6), ...toBone(o, n, op.bone || boneFor(o)), id });
       return { ok: true, id, res };
     }
     if (op.t === 'solo') {
-      const piece = byId(op.piece), c = piece?.chunks[op.chunk];
+      const piece = byId(op.piece), ci = chunkOf(piece, op), c = piece?.chunks[ci];
       if (!c) return { ok: false, msg: 'chunk' };
       if (!silent) snapshot();
       const id = op.id || newId();
@@ -430,15 +468,16 @@ export function createPrintModes(ctx) {
       s.pieces.push(solo);
       solo.float = floatFor(solo, piece);
       solo.born = performance.now();
-      s.ops.push({ ...op, id });
+      s.ops.push({ ...op, chunk: ci, src: c.src, id });
       return { ok: true, id };
     }
     if (op.t === 'delchunk') {
-      const piece = byId(op.piece);
-      if (!piece || !piece.chunks[op.chunk] || piece.chunks.length < 2) return { ok: false, msg: 'chunk' };
+      const piece = byId(op.piece), ci = chunkOf(piece, op);
+      if (!piece || !piece.chunks[ci] || piece.chunks.length < 2) return { ok: false, msg: 'chunk' };
       if (!silent) snapshot();
-      replace(piece.id, [{ ...piece, chunks: piece.chunks.filter((_, i) => i !== op.chunk) }]);
-      s.ops.push(op);
+      const src = piece.chunks[ci].src;
+      replace(piece.id, [{ ...piece, chunks: piece.chunks.filter((_, i) => i !== ci) }]);
+      s.ops.push({ ...op, chunk: ci, src });
       return { ok: true };
     }
     if (op.t === 'del') {
@@ -580,7 +619,8 @@ export function createPrintModes(ctx) {
     if (!P || S.busy) return;
     const piece = byId(P.piece);
     const name = P.joint ? defaultName(P.joint) : null;
-    const op = { t: 'cut', piece: P.piece, joint: P.joint || undefined, o: P.o.toArray().map(v => +v.toFixed(6)), n: P.n.toArray().map(v => +v.toFixed(6)), r: +P.r.toFixed(6), pin: S.pin.on ? { ...S.pin } : { on: false }, name };
+    const jb = P.joint && JOINTS.find(j => j.id === P.joint)?.a;
+    const op = { t: 'cut', piece: P.piece, joint: P.joint || undefined, o: P.o.toArray().map(v => +v.toFixed(6)), n: P.n.toArray().map(v => +v.toFixed(6)), r: +P.r.toFixed(6), pin: S.pin.on ? { ...S.pin } : { on: false }, name, ...toBone(P.o, P.n, jb || boneFor(P.o)) };
     $('cutGo')?.classList.add('busy');
     setTimeout(() => {
       const r = run(op);
