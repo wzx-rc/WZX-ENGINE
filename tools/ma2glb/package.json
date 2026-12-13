@@ -1,0 +1,1 @@
+{ "name": "ma2glb-tools", "private": true, "type": "module", "dependencies": { "meshoptimizer": "0.22.0" } }
