@@ -1,5 +1,7 @@
 #include "App.h"
+#include "AiControl.h"
 #include "GameHost.h"
+#include "CurveEditor.h"
 #include "backends/imgui_impl_win32.h"
 #include "vp3d/shaders/Shared.h"
 #include "atelier/material_ui.h"
@@ -117,8 +119,19 @@ bool App::init(HINSTANCE inst, const Options& opt) {
     m_rs.ddgiProbeBudget = opt.probes;
     m_rs.ddgiView = opt.ddgiView;
     m_rs.temporalCap = opt.temporalCap;
-    m_rs.ddgiHysteresis = opt.hysteresis;
-    if (!opt.raster) setRenderMode(opt.ddgi ? (opt.ddgiRaster ? 1 : 3) : 2);
+    m_rs.ddgiProgressive = opt.progressive != 0;
+    m_rs.giRasterWhileMoving = opt.rasterMoving != 0;
+    m_rs.ddgiHysteresis = opt.hysteresis >= 0 ? opt.hysteresis : (m_rs.ddgiProgressive ? 0.995f : 0.97f);
+    if (opt.splitPx > 0) m_rs.rcSplitProbePx = opt.splitPx;
+    if (opt.splitHistory >= 0) m_rs.rcSplitHistory = opt.splitHistory;
+    m_rs.rcSplitDebug = opt.splitDebug;
+    if (opt.aaQuality >= 0) m_rs.aaQuality = opt.aaQuality;
+    if (opt.shadowQuality >= 0) m_rs.shadowQuality = opt.shadowQuality;
+    if (opt.splitFilter >= 0) m_rs.rcSplitFilter = opt.splitFilter != 0;
+    if (opt.splitInterval > 0) m_rs.rcSplitInterval = opt.splitInterval;
+    if (opt.splitCascades > 0) m_rs.rcSplitCascades = opt.splitCascades;
+    if (opt.split) setRenderMode(4);
+    else if (!opt.raster) setRenderMode(opt.ddgi ? (opt.ddgiRaster ? 1 : 3) : 2);
     ShowWindow(m_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(m_hwnd);
 
@@ -131,10 +144,42 @@ bool App::init(HINSTANCE inst, const Options& opt) {
     }
     if (!opt.openPath.empty()) loadSceneFile(opt.openPath);
     if (!opt.hdri.empty()) setHdri(opt.hdri);
+    if (opt.denoiser >= 0) {   // --denoiser 0 off, 1 a-trous, 2 Open Image Denoise (progressive path tracing)
+        m_rs.denoise = opt.denoiser != 0;
+        m_rs.oidn = opt.denoiser == 2;
+    }
+    // automated capture of the progressive view: the image of --spp samples is the final one (OIDN denoises it), shown
+    // at once (no fade)
+    if (!opt.shotPath.empty() && opt.shotSeq == 0 && !m_rs.raster && !m_rs.ddgi) {
+        m_rs.maxSamples = std::max(1, opt.shotSpp);
+        m_rs.oidnBlendFrames = 0;
+        m_rs.dlss = false;   // (the still image: no DLSS frames at the start unless --dlss asks for them)
+    }
+    if (opt.adaptive >= 0) m_rs.adaptive = opt.adaptive != 0;
+    if (opt.adaptThreshold > 0) m_rs.adaptThreshold = opt.adaptThreshold;
+    if (opt.sppMap) m_rs.sppMap = true;
+    if (opt.shotGpuMs > 0) m_rs.maxSamples = 1 << 20;   // equal GPU time captures: no samples cap
+    if (opt.dlss >= 0) {   // --dlss 0 a-trous while moving, 1 DLSS Ray Reconstruction (optimal input), 2 DLSS at full size (DLAA)
+        m_rs.dlss = opt.dlss != 0;
+        m_rs.dlssInput = opt.dlss == 2 ? 1 : 0;
+    }
+    if (opt.camDist > 0) m_scene.camera.distance *= opt.camDist;   // test: camera closer (< 1) or further
+    if (opt.camPitch > -100) m_scene.camera.pitch = radians(opt.camPitch);
     if (opt.select >= 0 && opt.select < (int)m_scene.objects.size()) m_selected = opt.select;
-    if (opt.tool >= 0 && opt.tool <= TOOL_ROTATE) m_tool = (Tool)opt.tool;
+    if (opt.tool >= 0 && opt.tool <= TOOL_SCALE) m_tool = (Tool)opt.tool;
+    if (opt.aa >= 1) m_msaa = opt.aa;
+    if (opt.demoCameras) demoCameras();
+    if (opt.snap >= 0) { th::settings().snap.gridPoint = std::clamp(opt.snap, 0, 2); m_snapAbsolute = m_magnet = true; }
+    if (opt.pivotEdit) m_pivotEdit = true;
+    if (opt.selStyle >= 0) m_rs.selectionStyle = opt.selStyle;
+    if (opt.layout >= 0) setLayout(opt.layout);
+    for (int k = 0; k < VCAM_COUNT; ++k)
+        if (opt.cam == viewCamName(k)) setViewAxis(k);
+    if (opt.cam == "render" && renderCamera() >= 0) lookThroughRenderCam();
     m_game = new GameHost(*this);   // node graph, Play, builds, command API
     m_game->init();
+    m_curves = new CurveEditor(*this);   // Create > Curve, point editing
+    m_curves->testReport = opt.curveTest;
     if (m_pendingVillage.type == Json::Array) {   // the scene opened from the command line has a village
         m_game->loadVillage(m_pendingVillage);
         m_pendingVillage = Json();
@@ -158,12 +203,14 @@ int App::run() {
         frame();
     }
     m_renderer.waitIdle();
+    delete m_curves;
+    m_curves = nullptr;
     delete m_game;
     m_game = nullptr;
     atelier::material::Shutdown();
     m_gui.shutdown();
     m_renderer.shutdown();
-    return 0;
+    return m_exitCode;
 }
 
 LRESULT App::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -253,6 +300,7 @@ bool App::saveBakedProbesFile(const std::wstring& path) {
 // has been still for half a second; a finished bake is saved. Bake now (button) forces it.
 void App::updateBake() {
     if (!m_rs.raster || !m_rs.bakedProbes) { m_bakeNow = false; return; }
+    if (m_pf.active) return;   // the renderer holds the Prefab studio scene
     const uint64_t now = GetTickCount64();
     const uint32_t sig = m_renderer.bakeSignature(m_scene);
     if (m_renderer.baking()) return;
@@ -276,14 +324,23 @@ void App::updateBake() {
 }
 
 // Modes of the viewport: 0 Lit (real-time raster), 1 Metal iOS (Lit + DDGI probes without ray tracing, what the iOS
-// build renders), 2 progressive path tracing (exact, denoiser optional), 3 GI probes with ray tracing (DDGI).
+// build renders), 2 progressive path tracing (exact, denoiser optional), 3 GI probes with ray tracing (DDGI),
+// 4 Split Radiance Cascades (raster view lit by sparse cascades rebuilt every frame: no history, so no ghosting).
 void App::setRenderMode(int mode) {
     m_rs.raster = mode == 0;
     m_rs.historyFixes = true;
-    m_rs.ddgi = mode == 1 || mode == 3;
+    m_rs.ddgi = mode == 1 || mode == 3 || mode == 4;
     m_rs.ddgiRaster = mode == 1;
-    // progressive: exact, no denoiser by default (the option is in the Render tab); GI: off by default (it blurs shadows)
-    m_rs.denoise = false;
+    // the raster view of the probes: Split RC's own, else kept (diagnostic --ddgi-raster-view of the DDGI modes)
+    m_rs.ddgiRasterView = mode == 4 || (m_rs.ddgiRasterView && !m_rs.rcSplit);
+    m_rs.giMethod = mode == 4 ? 1 : 0;
+    m_rs.rcSplit = mode == 4;
+    m_rs.rcScreen = false;
+    m_rs.rcHysteresis = 0.0f;
+    // progressive: Open Image Denoise by default (the a-trous filter while the view moves, and alone when OIDN is not
+    // installed); GI: off by default (it blurs shadows)
+    m_rs.denoise = mode == 2;
+    m_rs.oidn = true;
     m_quality = mode == 2 ? 1 : 0;
     applyQuality();
     markDirty();
@@ -291,7 +348,7 @@ void App::setRenderMode(int mode) {
 
 int App::renderMode() const {
     if (m_rs.raster) return 0;
-    if (m_rs.ddgi) return m_rs.ddgiRaster ? 1 : 3;
+    if (m_rs.ddgi) return m_rs.ddgiRaster ? 1 : (m_rs.rcSplit && m_rs.giMethod == 1 ? 4 : 3);
     return 2;
 }
 
@@ -325,10 +382,12 @@ void App::status(const std::wstring& text, int level) {
 }
 
 void App::loadScene(int id, bool newScene) {
+    const int previous = m_sceneId;
     m_sceneId = id;
-    m_probeKey = id == SCENE_CORNELL ? "cornell" : (id == SCENE_LOOKDEV ? "lookdev" : "studio");
+    m_probeKey = id == SCENE_CORNELL ? "cornell" : (id == SCENE_LOOKDEV ? "lookdev" : (id == SCENE_CONCEPT ? "concept" : "studio"));
     if (id == SCENE_CORNELL) buildCornellBox(m_scene);
     else if (id == SCENE_LOOKDEV) buildLookDevScene(m_scene);
+    else if (id == SCENE_CONCEPT) buildConceptScene(m_scene);
     else buildStudioScene(m_scene);
     m_hdriPath.clear();   // the new scene has no HDRI (LookDev gets one below)
     m_selected = -1;
@@ -343,6 +402,13 @@ void App::loadScene(int id, bool newScene) {
     if (id == SCENE_CORNELL) m_scene.env.ambient = float3(0.16f, 0.15f, 0.13f);
     m_rs.vignette = id == SCENE_CORNELL ? 0.10f : 0.18f;
     m_tool = id == SCENE_CORNELL ? TOOL_SELECT : TOOL_MOVE;
+    // Concept: the reference picture, the cube selected and the edges of the shapes drawn over them
+    if (id == SCENE_CONCEPT) {
+        m_rs.vignette = 0.32f;
+        m_rs.wireframe = 2;
+        for (size_t i = 0; i < m_scene.objects.size(); ++i)
+            if (m_scene.objects[i].name == "Cube") m_selected = (int)i;
+    } else if (previous == SCENE_CONCEPT && m_rs.wireframe == 2) m_rs.wireframe = 0;
     m_gz = GizmoDrag();
     if (id == SCENE_LOOKDEV) setHdri(m_lastHdri.empty() ? defaultHdri() : m_lastHdri);
     m_renderer.setScene(m_scene);
@@ -352,6 +418,8 @@ void App::loadScene(int id, bool newScene) {
     m_activeView = 0;
     generateThumbnails();
     m_scene.camera = m_views[0].cam;
+    resetViewCams();   // persp is this camera, top / front / side frame the scene
+    loadActiveCamera();
     log("Scene loaded: " + m_scene.name, 1);
     m_placeholderMat.clear();
     if (newScene) {
@@ -445,6 +513,7 @@ void App::frame() {
     m_lastTick = now;
     updateBake();
 
+    if (m_curves) m_curves->beginFrame();   // --curve-test sequence
     if (m_pendingAction) runPendingAction();
     if (m_pendingScene >= 0) {
         int s = m_pendingScene;
@@ -454,16 +523,22 @@ void App::frame() {
 
     m_gui.newFrame();
     m_interacting = false;
+    // a pane looking through a camera object follows it (moved by the manipulators, the inspector, undo...)
+    if (m_panes[m_activePane].cam == VCAM_OBJECT) loadActiveCamera();
     // game layer first: it owns the keys and the graph overlay (drawn after the editor, below)
     bool gameKeys = m_game && m_game->beginFrame();
-    if (!gameKeys && m_workspace == 0) handleShortcuts();   // Graph / Material Studio have their own shortcuts
+    if (!gameKeys && m_workspace == 0 && !(m_curves && m_curves->keys())) handleShortcuts();   // Graph / Material Studio have their own shortcuts; the curve tools use some keys first
+    if (!gameKeys && m_workspace == 3) prefabShortcuts();
     if (!m_game || !m_game->playerMode()) {
         drawEditor();
         drawSaveChangesPopup();
     }
+    spaceInput(!gameKeys && m_workspace == 0 && !(m_game && m_game->playerMode()));   // Space: the pane alone, or the view menu (held)
+    pivotInput(!gameKeys && m_workspace == 0 && !(m_game && (m_game->playerMode() || m_game->playing())));   // Edit Pivot (D, Insert), Center Pivot (Alt+Y)
+    storeActiveCamera();   // the other panes see this camera as it is now (a camera object: moved with the view)
     if (m_game) m_game->update(m_dt);
     updateDocState();
-    if (m_turntable) {
+    if (m_turntable && !orbitLocked()) {
         m_scene.camera.yaw += 0.006f;
         cameraChanged();
     }
@@ -482,11 +557,70 @@ void App::frame() {
         ImVec2 ds = ImGui::GetIO().DisplaySize;
         m_rcView = {0, 0, ds.x, ds.y};
         m_vpPx = {0, 0, std::max(16, (int)ds.x), std::max(16, (int)ds.y)};
+        m_rs.pixelScale = 1.0f;
         m_viewportVisible = true;
     }
     outlinerSync();   // Scene Manager: ids, the children follow their parent (before the render)
+    {
+        // editor overlays: ground grid (not in Play or a built game) and the selection glow, restarted when the selection changes
+        size_t sig = (size_t)(m_selected + 1);
+        for (int i : m_multi) sig = sig * 1315423911u + (size_t)(i + 1);
+        double now = ImGui::GetTime();
+        if (sig != m_selSig) { m_selSig = sig; m_selSince = now; }
+        m_rs.selectionAge = (float)(now - m_selSince);
+        // screen centre and radius of the selection (viewport pixels): the light of the glow runs around it
+        std::vector<int> sel = selectionAll();
+        if (!sel.empty() && m_rcView.w > 1 && m_rcView.h > 1) {
+            float3 mn(1e30f), mx(-1e30f);
+            for (int i : sel) {
+                if (i < 0 || i >= (int)m_scene.objects.size()) continue;
+                const Object& o = m_scene.objects[i];
+                float3 a, b;
+                aabbOf(o, o.position, objRot(o), a, b);
+                mn = minv(mn, a);
+                mx = maxv(mx, b);
+            }
+            float3 cr, cu, cf;
+            m_scene.camera.basis(cr, cu, cf);
+            float2 sc, se;
+            float3 c = (mn + mx) * 0.5f;
+            if (mn.x <= mx.x && project(c, sc) && project(c + cr * (length(mx - mn) * 0.5f), se)) {
+                const float kx = m_vpPx.w / m_rcView.w, ky = m_vpPx.h / m_rcView.h;
+                m_rs.selectionCenter = float2((sc.x - m_rcView.x) * kx, (sc.y - m_rcView.y) * ky);
+                m_rs.selectionRadius = std::max(8.0f, std::fabs(se.x - sc.x) * kx);
+            }
+        }
+        const bool game = m_game && (m_game->playing() || m_game->playerMode());
+        // editor grid: the options of the Grid Options window (saved with the UI settings)
+        const GridOptions& go = th::settings().grid;
+        m_rs.editorGrid = go.visible && !game ? std::max(go.sceneSpacing ? m_scene.gridScale : go.every, 1e-3f) : 0.0f;
+        EditorGridStyle& gs = m_rs.grid;
+        gs.flags = (go.lines ? EditorGridStyle::Lines : 0u) | (go.subdivLines ? EditorGridStyle::Subdivisions : 0u) |
+                   (go.axes ? EditorGridStyle::Axes : 0u) | (go.axes && go.arrows ? EditorGridStyle::Arrows : 0u) | (go.fade ? EditorGridStyle::Fade : 0u);
+        gs.subdivisions = go.subdivisions;
+        gs.extent = go.extent;
+        gs.widthGrid = go.widthGrid;
+        gs.widthSub = go.widthSub;
+        gs.widthAxis = go.thickAxes ? go.widthAxis : go.widthGrid;
+        gs.opacity = go.opacity;
+        auto f4 = [](const ImVec4& v) { return float4(v.x, v.y, v.z, v.w); };
+        gs.colorGrid = f4(go.colorGrid);
+        gs.colorSub = f4(go.colorSub);
+        gs.colorX = f4(go.colorX);
+        gs.colorY = f4(go.colorY);
+        gs.colorZ = f4(go.colorZ);
+        m_rs.editorGridAxis = std::max(std::max(m_rs.editorGrid, m_scene.gridScale) * 2.5f, (m_scene.camera.ortho ? m_scene.camera.orthoHeight : m_scene.camera.distance) * 0.45f);
+    }
     m_viewportRendered = false;
-    if (m_workspace == 2 && m_matHost.want) {
+    if (m_workspace != 3 && m_pf.active) {   // leaving the Prefab studio: the renderer gets the main scene back
+        m_pf.active = false;
+        m_renderer.setScene(m_scene);
+        markDirty();
+    }
+    if (m_workspace == 3) {
+        renderPrefab();
+        m_viewportRendered = true;
+    } else if (m_workspace == 2 && m_matHost.want) {
         m_matHost.want = false;
         renderMaterialPreview();
         m_viewportRendered = true;
@@ -499,6 +633,7 @@ void App::frame() {
         m_renderer.renderToTexture(m_scene, m_rs, m_vpPx, m_selected);
         m_gui.viewportTexture();   // refresh the SRV (the texture is recreated when the viewport size changes)
         m_viewportRendered = true;
+        renderPanes();   // the other panes of the layout, the camera preview
     }
     // built game: the editor's viewport canvas is not drawn, so the 3D view is the background of the window
     if (m_game && m_game->playerMode() && m_viewportRendered)
@@ -520,17 +655,43 @@ void App::frame() {
 
     // Stability test (command line): camera and first object moved every frame, flicker statistics of the viewport.
     ++m_frameCounter;
+    gizmoScript();
+    selfTestFrame();
     if (m_opt.sway > 0 || m_opt.anim) {
         const float t = (float)m_frameCounter * (2.0f * kPi / 120.0f);
         if (m_frameCounter <= 1) {
             m_swayBase = m_scene.camera.yaw;
             if (!m_scene.objects.empty()) m_animBase = m_scene.objects[0].position.y;
         }
-        if (m_opt.sway > 0) m_scene.camera.yaw = m_swayBase + m_opt.sway * std::sin(t);
+        if (m_opt.sway > 0 && (m_opt.swayStop <= 0 || m_frameCounter <= m_opt.swayStop)) {   // (--sway-stop N: still from frame N)
+            m_scene.camera.yaw = m_swayBase + m_opt.sway * std::sin(t);
+            if (!m_rs.raster && !m_rs.ddgi) markDirty();   // progressive: a moving camera restarts the accumulation, as in use
+        }
         if (m_opt.anim && !m_scene.objects.empty()) {
             m_scene.objects[0].position.y = m_animBase + 3.0f * (0.5f - 0.5f * std::cos(t));
             markDirty();
         }
+    }
+    // Ghosting test (command line): an object and / or the first light swing by a vector, sin(2 pi frame / period).
+    // --anim-at F: frozen at the pose of frame F (the converged reference of that pose).
+    if (m_opt.animObject >= 0 || m_opt.animLight) {
+        if (m_frameCounter <= 1) {
+            if (m_opt.animObject < (int)m_scene.objects.size()) m_animObjBase = m_scene.objects[m_opt.animObject].position;
+            if (!m_scene.lights.empty()) {
+                m_animLightBase = m_scene.lights[0].position;
+                m_animLightTarget = m_scene.lights[0].target;
+            }
+        }
+        const bool stopped = m_opt.animStop >= 0 && m_frameCounter > m_opt.animStop;
+        const int frame = m_opt.animAt >= 0 ? m_opt.animAt : (stopped ? m_opt.animStop : m_frameCounter);
+        const float k = std::sin((float)frame * 2.0f * kPi / (float)std::max(2, m_opt.animPeriod));
+        if (m_opt.animObject >= 0 && m_opt.animObject < (int)m_scene.objects.size())
+            m_scene.objects[m_opt.animObject].position = m_animObjBase + m_opt.animMove * k;
+        if (m_opt.animLight && !m_scene.lights.empty()) {
+            m_scene.lights[0].position = m_animLightBase + m_opt.animMove * k;
+            m_scene.lights[0].target = m_animLightTarget + m_opt.animMove * k;
+        }
+        if ((m_opt.animAt < 0 && !stopped) || m_frameCounter <= 1) markDirty();
     }
     if (!m_opt.statPath.empty() && m_frameCounter >= m_opt.statFrom) {
         std::vector<uint8_t> img;
@@ -560,12 +721,45 @@ void App::frame() {
     }
     // Automated capture (command line): window image once the viewport has enough samples.
     // (stability tests reset the accumulation every frame: their capture comes at frame shotSpp)
-    const bool moving = m_opt.sway > 0 || m_opt.anim;
-    if (!m_opt.shotPath.empty() && (moving ? m_frameCounter >= m_opt.shotSpp : ((int)m_renderer.sampleCount() >= m_opt.shotSpp || !m_viewportRendered)) && m_frameCounter > 6) {
+    const bool moving = m_opt.sway > 0 || m_opt.anim || ((m_opt.animObject >= 0 || m_opt.animLight) && m_opt.animAt < 0);
+    // --shot-seq N: N window images, one every 8 frames (animations such as the selection glow), then exit
+    if (!m_opt.shotPath.empty() && m_opt.shotSeq > 0) {
+        if (m_frameCounter > 12 && m_frameCounter % 8 == 0) {
+            std::vector<uint8_t> img;
+            uint32_t w, h;
+            std::wstring base = m_opt.shotPath.substr(0, m_opt.shotPath.find_last_of(L'.'));
+            wchar_t num[16];
+            swprintf_s(num, L"_%02d.png", m_shotSeqDone);
+            if (m_renderer.readBackBuffer(img, w, h)) savePng(base + num, img, w, h);
+            if (++m_shotSeqDone >= m_opt.shotSeq) m_running = false;
+        }
+        m_renderer.present(true);
+        return;
+    }
+    // --shot-gpu-ms: equal GPU time captures (adaptive sampling tests), the GPU time of the accumulation summed
+    if (m_opt.shotGpuMs > 0 && m_renderer.sampleCount() > 0 && m_frameCounter > 6) m_shotGpuAcc += m_renderer.gpuFrameMs();
+    const bool shotReady = m_opt.shotGpuMs > 0 ? m_shotGpuAcc >= m_opt.shotGpuMs
+                                               : ((int)m_renderer.sampleCount() >= m_opt.shotSpp || !m_viewportRendered);
+    if (!m_opt.shotPath.empty() && (moving ? m_frameCounter >= m_opt.shotSpp : shotReady) && m_frameCounter > (m_opt.gizmoDemo.empty() && m_opt.openMenu.empty() ? 6 : 12)) {   // (a menu opened at frame 10: captured after)
         std::vector<uint8_t> img;
         uint32_t w, h;
         bool ok = m_opt.shotViewport ? m_renderer.readViewport(img, w, h) : m_renderer.readBackBuffer(img, w, h);
         if (ok) savePng(m_opt.shotPath, img, w, h);
+        if (FILE* tf = _wfopen((m_opt.shotPath + L".txt").c_str(), L"w")) {   // GPU timings of the last frame
+            fprintf(tf, "gpu_ms=%.3f split_ms=%.3f gi_update_ms=%.3f gi_blend_ms=%.3f frames=%d size=%ux%u\n", m_renderer.gpuFrameMs(),
+                    m_renderer.splitMs(), m_renderer.giUpdateMs(), m_renderer.giBlendMs(), m_frameCounter, w, h);
+            const vp3d::RCStats& rst = m_renderer.rcStats();
+            fprintf(tf, "split_keys=%u,%u,%u,%u,%u,%u capacity=%u,%u,%u,%u,%u,%u\n", rst.splitProbes[0], rst.splitProbes[1], rst.splitProbes[2],
+                    rst.splitProbes[3], rst.splitProbes[4], rst.splitProbes[5], rst.splitCapacity[0], rst.splitCapacity[1],
+                    rst.splitCapacity[2], rst.splitCapacity[3], rst.splitCapacity[4], rst.splitCapacity[5]);
+            if (!m_renderer.srcProfile.empty()) fprintf(tf, "passes_ms=%s\n", m_renderer.srcProfile.c_str());
+            if (m_renderer.oidnRuns() > 0 || m_renderer.oidnFailed())   // Open Image Denoise of the progressive view
+                fprintf(tf, "oidn_device=%s oidn_ms=%.1f oidn_runs=%d oidn_spp=%u status=%s\n", m_renderer.oidnDevice().c_str(),
+                        m_renderer.oidnMs(), m_renderer.oidnRuns(), m_renderer.oidnSamples(), m_renderer.oidnStatus().c_str());
+            fprintf(tf, "spp=%u gpu_total_ms=%.0f dlss=%d dlss_input=%ux%u dlss_status=%s\n", m_renderer.sampleCount(), m_shotGpuAcc,
+                    m_renderer.dlssActive() ? 1 : 0, m_renderer.dlssInputW(), m_renderer.dlssInputH(), m_renderer.dlssStatus().c_str());
+            fclose(tf);
+        }
         if (const char* dump = getenv("VP3D_DUMP_CAPTURE")) {   // debug: the probe cube captures of the last frame
             std::vector<float> cap;
             uint32_t cw, ch;
@@ -592,37 +786,32 @@ void App::frame() {
 // --------------------------------------------------------------------------- camera & picking
 
 void App::cameraRay(float px, float py, float3& o, float3& d) const {
-    const Camera& c = m_scene.camera;
-    float3 right, up, fwd;
-    c.basis(right, up, fwd);
-    float u = (px - m_rcView.x) / m_rcView.w, v = (py - m_rcView.y) / m_rcView.h;
-    float t = std::tan(c.fovY * 0.5f);
-    float aspect = m_rcView.w / m_rcView.h;
-    o = c.eye();
-    d = normalize(fwd + right * ((2 * u - 1) * aspect * t) + up * ((1 - 2 * v) * t));
+    const float u = (px - m_rcView.x) / m_rcView.w, v = (py - m_rcView.y) / m_rcView.h;
+    // (orthographic: the rays start far behind the eye, the objects behind it are picked too)
+    m_scene.camera.ray(2 * u - 1, 1 - 2 * v, m_rcView.w / m_rcView.h, o, d, 1e4f);
 }
 
 bool App::project(const float3& p, float2& s) const {
-    const Camera& c = m_scene.camera;
-    float3 r, u, f;
-    c.basis(r, u, f);
-    float3 v = p - c.eye();
-    float z = dot(v, f);
-    if (z < 1e-3f) return false;
-    float t = std::tan(c.fovY * 0.5f), a = m_rcView.w / m_rcView.h;
-    float x = dot(v, r) / (z * t * a), y = dot(v, u) / (z * t);
-    s = float2(m_rcView.x + (0.5f + 0.5f * x) * m_rcView.w, m_rcView.y + (0.5f - 0.5f * y) * m_rcView.h);
+    float2 n;
+    if (!m_scene.camera.project(p, m_rcView.w / m_rcView.h, n)) return false;
+    s = float2(m_rcView.x + (0.5f + 0.5f * n.x) * m_rcView.w, m_rcView.y + (0.5f - 0.5f * n.y) * m_rcView.h);
     return true;
 }
 
-void App::aabbOf(const Object& o, const float3& pos, const float4& rot, float3& mn, float3& mx) {
+void App::aabbOf(const Object& o, const float3& pos, const float4& rot, float3& mn, float3& mx) const {
+    if (o.curve.valid() && m_curves) {   // curve: its world box moved to pos
+        m_curves->worldBounds(o, mn, mx);
+        mn = mn - o.position + pos;
+        mx = mx - o.position + pos;
+        return;
+    }
     if (o.mesh < 0 || o.mesh >= (int)m_scene.meshes.size()) { mn = mx = pos; return; }   // group node: its pivot
     float3 a, b;
     m_scene.meshes[o.mesh].bounds(a, b);
     mn = float3(1e30f);
     mx = float3(-1e30f);
     for (int i = 0; i < 8; ++i) {
-        float3 p = qRot(rot, float3((i & 1) ? b.x : a.x, (i & 2) ? b.y : a.y, (i & 4) ? b.z : a.z) * o.scale) + pos;
+        float3 p = qRot(rot, (float3((i & 1) ? b.x : a.x, (i & 2) ? b.y : a.y, (i & 4) ? b.z : a.z) - o.pivot) * o.scale) + pos;
         mn = minv(mn, p);
         mx = maxv(mx, p);
     }
@@ -630,6 +819,10 @@ void App::aabbOf(const Object& o, const float3& pos, const float4& rot, float3& 
 
 void App::setPivotKeepEye(const float3& p) {
     Camera& c = m_scene.camera;
+    if (c.ortho) {   // (an orthographic view keeps its direction: centred on the point)
+        c.target = p;
+        return;
+    }
     float3 eye = c.eye();
     float3 v = eye - p;
     float dist = length(v);
@@ -643,6 +836,8 @@ void App::setPivotKeepEye(const float3& p) {
 void App::frameSelection() {
     float3 mn(1e30f), mx(-1e30f);
     auto addObj = [&](const Object& o) {
+        float3 ca, cb;
+        if (o.curve.valid() && m_curves && m_curves->worldBounds(o, ca, cb)) { mn = minv(mn, ca); mx = maxv(mx, cb); return; }
         if (o.mesh < 0 || o.mesh >= (int)m_scene.meshes.size()) {   // group node: its children
             std::vector<NodeRef> d;
             nodeDescendants(o.id, d);
@@ -692,7 +887,8 @@ void App::frameSelection() {
     Camera& c = m_scene.camera;
     c.target = (mn + mx) * 0.5f;
     float radius = length(mx - mn) * 0.5f;
-    c.distance = std::max(radius / std::sin(c.fovY * 0.5f) * 1.1f, 1.0f);
+    if (c.ortho) c.orthoHeight = std::max(radius * 2.2f / std::min(1.0f, m_rcView.w / std::max(m_rcView.h, 1.0f)), 0.05f);
+    else c.distance = std::max(radius / std::sin(c.fovY * 0.5f) * 1.1f, 1.0f);
     cameraChanged();
 }
 
@@ -708,18 +904,8 @@ void App::toggleGroundGrid() {
     else status(L"No ground grid in this scene", 2);
 }
 
-void App::setViewAxis(int axis) {
-    Camera& c = m_scene.camera;
-    switch (axis) {
-    case 0: c.yaw = 0; c.pitch = radians(10); break;            // perspective front
-    case 1: c.yaw = 0; c.pitch = 0; break;                       // face
-    case 2: c.yaw = kPi; c.pitch = 0; break;                     // arriere
-    case 3: c.yaw = -kPi * 0.5f; c.pitch = 0; break;             // gauche
-    case 4: c.yaw = kPi * 0.5f; c.pitch = 0; break;              // droite
-    case 5: c.yaw = 0.001f; c.pitch = radians(89.0f); break;     // dessus
-    }
-    cameraChanged();
-}
+// The active pane looks through a built-in camera (ViewCam): persp, top, front, side, bottom, back, left.
+void App::setViewAxis(int cam) { setPaneCamera(m_activePane, std::clamp(cam, 0, VCAM_COUNT - 1)); }
 
 void App::handleShortcuts() {
     ImGuiIO& io = ImGui::GetIO();
@@ -746,15 +932,18 @@ void App::handleShortcuts() {
         else if (sel.empty()) m_pendingScene = SCENE_STUDIO;
     }
     if (pressed(ImGuiKey_F3)) m_pendingScene = SCENE_LOOKDEV;
+    if (pressed(ImGuiKey_F4)) m_pendingScene = SCENE_CONCEPT;
     if (pressed(ImGuiKey_F12)) saveScreenshot(false);
     if (pressed(ImGuiKey_P)) setRenderMode(m_rs.raster ? 2 : 0);            // Lit <-> progressive path tracing
     if (pressed(ImGuiKey_L)) setRenderMode(m_rs.ddgi ? 2 : 3);              // ray traced probe GI (DDGI) <-> progressive path tracing
     if (pressed(ImGuiKey_Delete) && !placing) deleteSelected();
     if (io.WantCaptureKeyboard && !ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow)) return;
-    if (pressed(ImGuiKey_Q)) m_tool = TOOL_SELECT;
-    if (pressed(ImGuiKey_W) || pressed(ImGuiKey_G)) m_tool = TOOL_MOVE;
-    if (pressed(ImGuiKey_E)) m_tool = TOOL_ROTATE;
-    if (pressed(ImGuiKey_R) && !placing) m_tool = TOOL_SCALE;
+    // Alt+T: Advanced Scale (bounding box scaling); Q / W / E / R go back to the standard tools
+    if (io.KeyAlt && pressed(ImGuiKey_T)) { if (!placing) setAdvScale(!m_advScale); return; }
+    if (pressed(ImGuiKey_Q)) { m_tool = TOOL_SELECT; setAdvScale(false); }
+    if (pressed(ImGuiKey_W) || pressed(ImGuiKey_G)) { m_tool = TOOL_MOVE; setAdvScale(false); }
+    if (pressed(ImGuiKey_E)) { m_tool = TOOL_ROTATE; setAdvScale(false); }
+    if (pressed(ImGuiKey_R) && !placing) { m_tool = TOOL_SCALE; setAdvScale(false); }
     if (pressed(ImGuiKey_F)) frameSelection();
     if (pressed(ImGuiKey_T)) m_turntable = !m_turntable;
     if (pressed(ImGuiKey_Escape)) select(-1);
@@ -899,10 +1088,11 @@ void App::duplicateSelected() {
     std::function<int(int, uint32_t, bool)> copy = [&](int i, uint32_t parent, bool top) -> int {
         Object o = m_scene.objects[i];
         const uint32_t oldId = o.id;
-        if (!o.group && o.material >= 0 && o.material < (int)m_scene.materials.size()) {
+        if (!o.group && !o.camera && o.material >= 0 && o.material < (int)m_scene.materials.size()) {
             Material m = m_scene.materials[o.material];
             o.material = m_scene.addMaterial(m);
         }
+        o.camRender = false;   // (one render camera: the original)
         o.position.x += 8.0f;
         o.id = next++;
         if (!top) o.parent = parent;
@@ -1000,7 +1190,7 @@ void App::setColor(int pi) {
     pushUndo();
     const PaletteColor& c = palette()[pi];
     for (int sel : selectionAll()) {
-        if (m_scene.objects[sel].group) continue;   // a group has no material
+        if (m_scene.objects[sel].group || m_scene.objects[sel].camera) continue;   // a group or a camera has no material
         Material& m = m_scene.materials[m_scene.objects[sel].material];
         m.baseColor = c.linear();
         m.colorId = c.id;
@@ -1018,7 +1208,7 @@ void App::setPreset(int preset) {
     if (m_selected < 0) return;
     pushUndo();
     for (int sel : selectionAll())
-        if (!m_scene.objects[sel].group) applyPreset(m_scene.materials[m_scene.objects[sel].material], preset, 1.0f);
+        if (!m_scene.objects[sel].group && !m_scene.objects[sel].camera) applyPreset(m_scene.materials[m_scene.objects[sel].material], preset, 1.0f);
     markDirty();
 }
 
@@ -1081,6 +1271,7 @@ void App::generateThumbnails() {
 }
 
 void App::saveScreenshot(bool window) {
+    m_lastShot.clear();
     std::vector<uint8_t> img;
     uint32_t w, h;
     bool ok = window ? m_renderer.readBackBuffer(img, w, h) : m_renderer.readViewport(img, w, h);
@@ -1093,7 +1284,10 @@ void App::saveScreenshot(bool window) {
     wchar_t name[128];
     swprintf(name, 128, L"\\viewport_%04d%02d%02d_%02d%02d%02d_%uspp.png", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
              lt.tm_hour, lt.tm_min, lt.tm_sec, m_renderer.sampleCount());
-    if (savePng(dir + name, img, w, h)) status(L"Capture saved: captures" + std::wstring(name), 1);
+    if (savePng(dir + name, img, w, h)) {
+        m_lastShot = dir + name;
+        status(L"Capture saved: captures" + std::wstring(name), 1);
+    }
 }
 
 } // namespace app
@@ -1104,36 +1298,92 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     app::Options opt;
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; i < argc; ++i)   // MCP bridge of an AI app (AiControl.cpp): no window, stdin / stdout to the running editor
+        if (std::wstring(argv[i]) == L"--mcp") return app::runMcpBridge();
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         auto next = [&]() -> std::wstring { return i + 1 < argc ? std::wstring(argv[++i]) : std::wstring(); };
-        if (a == L"--scene") { std::wstring sc = next(); opt.scene = (sc == L"studio" || sc == L"village") ? app::SCENE_STUDIO : (sc == L"lookdev" ? app::SCENE_LOOKDEV : app::SCENE_CORNELL); }
+        if (a == L"--scene") { std::wstring sc = next(); opt.scene = (sc == L"studio" || sc == L"village") ? app::SCENE_STUDIO : ((sc == L"lookdev" ? app::SCENE_LOOKDEV : (sc == L"concept" ? app::SCENE_CONCEPT : app::SCENE_CORNELL))); }
         else if (a == L"--hdri") opt.hdri = next();
         else if (a == L"--tab") opt.inspectorTab = _wtoi(next().c_str());
         else if (a == L"--raster") opt.raster = _wtoi(next().c_str()) != 0;
         else if (a == L"--open") opt.openPath = next();
+        else if (a == L"--gizmo-test") opt.gizmoTest = next();
+        else if (a == L"--self-test") opt.selfTest = next();
+        else if (a == L"--cam") { std::wstring c = next(); opt.cam = std::string(c.begin(), c.end()); }
+        else if (a == L"--layout") opt.layout = _wtoi(next().c_str());
+        else if (a == L"--demo-cameras") opt.demoCameras = true;
+        else if (a == L"--snap") opt.snap = _wtoi(next().c_str());
+        else if (a == L"--pivot-edit") opt.pivotEdit = true;
+        else if (a == L"--sel-style") opt.selStyle = _wtoi(next().c_str());
+        else if (a == L"--shot-seq") opt.shotSeq = _wtoi(next().c_str());
+        else if (a == L"--aa") opt.aa = _wtoi(next().c_str());
+        else if (a == L"--gizmo-demo") opt.gizmoDemo = next();
+        else if (a == L"--open-menu") { std::wstring m = next(); opt.openMenu = std::string(m.begin(), m.end()); }
         else if (a.size() > 5 && a.find(L".json") != std::wstring::npos) opt.openPath = a;
         else if (a.size() > 4 && _wcsicmp(a.c_str() + a.size() - 4, L".wzx") == 0) opt.openPath = a;
         else if (a == L"--shot") opt.shotPath = next();
         else if (a == L"--shot-viewport") { opt.shotPath = next(); opt.shotViewport = true; }
         else if (a == L"--spp") opt.shotSpp = _wtoi(next().c_str());
+        else if (a == L"--denoiser") opt.denoiser = _wtoi(next().c_str());
+        else if (a == L"--dlss") opt.dlss = _wtoi(next().c_str());
+        else if (a == L"--adaptive") opt.adaptive = _wtoi(next().c_str());
+        else if (a == L"--adapt-threshold") opt.adaptThreshold = (float)_wtof(next().c_str());
+        else if (a == L"--spp-map") opt.sppMap = _wtoi(next().c_str()) != 0;
+        else if (a == L"--shot-gpu-ms") opt.shotGpuMs = (float)_wtof(next().c_str());
         else if (a == L"--view") opt.view = _wtoi(next().c_str());
         else if (a == L"--select") opt.select = _wtoi(next().c_str());
+        else if (a == L"--curve-test") opt.curveTest = next();
         else if (a == L"--tool") opt.tool = _wtoi(next().c_str());
         else if (a == L"--quality") opt.quality = _wtoi(next().c_str());
         else if (a == L"--light") opt.light = _wtoi(next().c_str());
         else if (a == L"--settings") opt.openSettings = true;
-        else if (a == L"--theme") { std::wstring t = next(); opt.theme = _wcsicmp(t.c_str(), L"ambre") == 0 ? "Ambre" : _wcsicmp(t.c_str(), L"corail") == 0 ? "Corail" : "Atelier"; }
+        else if (a == L"--theme") { std::wstring t = next(); opt.theme = _wcsicmp(t.c_str(), L"ambre") == 0 ? "Ambre" : _wcsicmp(t.c_str(), L"corail") == 0 ? "Corail" : (_wcsicmp(t.c_str(), L"spartan") == 0 || _wcsicmp(t.c_str(), L"halo") == 0) ? "Spartan" : "Atelier"; }
         else if (a == L"--sizes") swscanf_s(next().c_str(), L"%f,%f,%f", &opt.sizes.x, &opt.sizes.y, &opt.sizes.z);
         else if (a == L"--main-color") swscanf_s(next().c_str(), L"%f,%f,%f", &opt.mainColor.x, &opt.mainColor.y, &opt.mainColor.z);
-        else if (a == L"--workspace") { std::wstring w = next(); opt.workspace = w == L"graph" ? 1 : (w == L"material" ? 2 : 0); }
+        else if (a == L"--workspace") { std::wstring w = next(); opt.workspace = w == L"graph" ? 1 : (w == L"material" ? 2 : (w == L"prefab" ? 3 : 0)); }
+        else if (a == L"--prefab-view") opt.prefabView = _wtoi(next().c_str());
+        else if (a == L"--prefab-select") opt.prefabSelect = _wtoi(next().c_str());
+        else if (a == L"--prefab-tab") opt.prefabTab = _wtoi(next().c_str());
+        else if (a == L"--prefab-clip") opt.prefabClip = _wtoi(next().c_str());
+        else if (a == L"--prefab-time") opt.prefabTime = (float)_wtof(next().c_str());
+        else if (a == L"--prefab-open") opt.prefabOpen = next();
+        else if (a == L"--prefab-bottom") opt.prefabBottom = _wtoi(next().c_str());
+        else if (a == L"--prefab-save") opt.prefabSave = next();
+        else if (a == L"--prefab-uv") opt.prefabUv = next();
+        else if (a == L"--prefab-rig") opt.prefabRig = _wtoi(next().c_str());
+        else if (a == L"--prefab-joint") opt.prefabJoint = _wtoi(next().c_str());
+        else if (a == L"--prefab-fbx") opt.prefabRigFbx = next();
+        else if (a == L"--prefab-dq") opt.prefabDq = true;
+        else if (a == L"--prefab-export-gltf") opt.prefabExportGltf = next();
+        else if (a == L"--prefab-clip-name") opt.prefabClipName = next();
+        else if (a == L"--prefab-place") opt.prefabPlace = true;
+        else if (a == L"--prefab-light") opt.prefabLight = _wtoi(next().c_str());
         else if (a == L"--ddgi") opt.ddgi = _wtoi(next().c_str()) != 0;
         else if (a == L"--probes") opt.probes = _wtoi(next().c_str());
         else if (a == L"--ddgi-raster") opt.ddgiRaster = _wtoi(next().c_str()) != 0;
         else if (a == L"--ddgi-raster-view") opt.ddgiRasterView = _wtoi(next().c_str()) != 0;
+        else if (a == L"--split") opt.split = _wtoi(next().c_str()) != 0;
+        else if (a == L"--split-px") opt.splitPx = _wtoi(next().c_str());
+        else if (a == L"--split-history") opt.splitHistory = _wtoi(next().c_str());
+        else if (a == L"--split-debug") opt.splitDebug = _wtoi(next().c_str());
+        else if (a == L"--aa") opt.aaQuality = _wtoi(next().c_str());
+        else if (a == L"--shadow-quality") opt.shadowQuality = _wtoi(next().c_str());
+        else if (a == L"--split-filter") opt.splitFilter = _wtoi(next().c_str());
+        else if (a == L"--cam-dist") opt.camDist = (float)_wtof(next().c_str());
+        else if (a == L"--cam-pitch") opt.camPitch = (float)_wtof(next().c_str());
+        else if (a == L"--anim-object") opt.animObject = _wtoi(next().c_str());
+        else if (a == L"--anim-light") opt.animLight = _wtoi(next().c_str()) != 0;
+        else if (a == L"--anim-period") opt.animPeriod = _wtoi(next().c_str());
+        else if (a == L"--anim-at") opt.animAt = _wtoi(next().c_str());
+        else if (a == L"--anim-stop") opt.animStop = _wtoi(next().c_str());
+        else if (a == L"--anim-move") swscanf_s(next().c_str(), L"%f,%f,%f", &opt.animMove.x, &opt.animMove.y, &opt.animMove.z);
+        else if (a == L"--split-interval") opt.splitInterval = (float)_wtof(next().c_str());
+        else if (a == L"--split-cascades") opt.splitCascades = _wtoi(next().c_str());
         else if (a == L"--show-probes") opt.showProbes = _wtoi(next().c_str()) != 0;
         else if (a == L"--baked") opt.baked = _wtoi(next().c_str()) != 0;
         else if (a == L"--sway") opt.sway = (float)_wtof(next().c_str());
+        else if (a == L"--sway-stop") opt.swayStop = _wtoi(next().c_str());
         else if (a == L"--anim") opt.anim = _wtoi(next().c_str()) != 0;
         else if (a == L"--stat") opt.statPath = next();
         else if (a == L"--stat-from") opt.statFrom = _wtoi(next().c_str());
@@ -1142,6 +1392,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         else if (a == L"--ddgi-view") opt.ddgiView = _wtoi(next().c_str());
         else if (a == L"--temporal-cap") opt.temporalCap = _wtoi(next().c_str());
         else if (a == L"--hysteresis") opt.hysteresis = (float)_wtof(next().c_str());
+        else if (a == L"--progressive") opt.progressive = _wtoi(next().c_str());
+        else if (a == L"--raster-moving") opt.rasterMoving = _wtoi(next().c_str());
         else if (a == L"--size") {
             std::wstring s = next();
             swscanf_s(s.c_str(), L"%dx%d", &opt.width, &opt.height);

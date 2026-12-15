@@ -1,6 +1,7 @@
 // vp3d - scene description consumed by the renderer.
 #pragma once
 #include "MeshGen.h"
+#include "Curve.h"
 #include "EnvImage.h"
 #include <string>
 #include <vector>
@@ -24,6 +25,11 @@ struct Material {
     float coatRoughness = 0.05f;
     uint32_t flags = 0;            // MAT_FLAG_*
     int baseColorTex = -1;         // index in Scene::textures multiplied with baseColor (-1 = none)
+    // Roughness mask (fingerprints, smudges): Scene::textures index projected in object space (triplanar, roughTexScale
+    // repeats per unit, a random offset per object), its dark areas raise the roughness by up to roughTexStrength.
+    int roughnessTex = -1;
+    float roughTexScale = 0.125f;
+    float roughTexStrength = 0.0f;
     int preset = 0;                // app-defined preset id (UI only)
     int colorId = -1;              // app-defined palette colour id (UI only)
 };
@@ -32,6 +38,7 @@ struct Object {
     std::string name;
     std::string part;              // library part id (UI only)
     PrimitiveParams prim;          // parametric primitive (Create > Mesh): the mesh is built from it; type PRIM_NONE otherwise
+    CurveData curve;               // curve object (Create > Curve, part "CURVE", mesh -1): drawn by the editor only
     int mesh = 0;
     int material = 0;
     float3 position{0, 0, 0};
@@ -55,9 +62,24 @@ struct Object {
     int order = 0;                 // rank among its siblings in the Scene Manager
     bool group = false;            // group node: a transform only (mesh -1, part "GROUP"), never drawn or picked
     bool collapsed = false;        // Scene Manager: children folded
+    // Camera object (mesh -1, part "CAMERA"): a transform only, looking along its -Z with +Y up, drawn by the editor.
+    // The viewports can look through it; the render camera of the scene is the one with camRender. Ignored by the
+    // renderers and the players.
+    bool camera = false;
+    float camFovY = 0.61086524f;   // 35 degrees
+    bool camOrtho = false;
+    float camOrthoHeight = 10.0f;  // orthographic: scene units from the bottom of the view to its top
+    float camDistance = 10.0f;     // its pivot, this far in front of it (tumbling while looking through it)
+    float camAspect = 16.0f / 9.0f;   // shape of its image (resolution gate, preview)
+    bool camRender = false;
+    // Pivot (Edit Pivot, Center Pivot): the point of the geometry (object space) at the object position; the geometry
+    // is drawn at transform(v - pivot). 0: the origin of the mesh.
+    float3 pivot{0, 0, 0};
 
     Affine transform() const {
         Affine m = useRot ? Affine::trsQuat(position, rot, scale) : Affine::trs(position, yaw, scale);
+        if (pivot.x != 0.0f || pivot.y != 0.0f || pivot.z != 0.0f)   // (the pivot of the geometry at the position)
+            for (int i = 0; i < 3; ++i) m.m[i][3] -= m.m[i][0] * pivot.x + m.m[i][1] * pivot.y + m.m[i][2] * pivot.z;
         if (tiltX == 0.0f && tiltZ == 0.0f) return m;
         float3 w = m.point(tiltPivot);
         float cx = std::cos(tiltX), sx = std::sin(tiltX), cz = std::cos(tiltZ), sz = std::sin(tiltZ);
@@ -130,6 +152,9 @@ struct Environment {
     float intensity = 1.0f;
     bool visibleToCamera = true;
     float3 ambient{0.06f, 0.06f, 0.065f};  // extra fill used by the raster viewport (no GI there)
+    // hemisphere fill of the raster viewport (three.js HemisphereLight): sky and ground colours (linear), 0 = off
+    float3 hemiSky{0, 0, 0}, hemiGround{0, 0, 0};
+    float hemiIntensity = 0.0f;
     // HDRI (lat-long image): replaces the gradient for lighting, reflections and the background when set.
     EnvImagePtr hdri;
     float hdriIntensity = 1.0f;
@@ -147,10 +172,23 @@ struct Camera {
     float focalLengthMm = 50.0f;  // used for aperture size together with fStop
     float focusDistance = 10.0f;
     float sensorScale = 1.0f;     // scene units per meter, for physically scaled aperture
+    // Orthographic projection (top / front / side views): orthoHeight scene units from the bottom of the view to its
+    // top; the eye stays where the orbit puts it, the rays are parallel to the view direction (no depth of field).
+    bool ortho = false;
+    float orthoHeight = 10.0f;
 
     float3 eye() const;
-    void basis(float3& right, float3& up, float3& fwd) const;
+    void basis(float3& right, float3& up, float3& fwd) const;   // straight down / up: right is the yaw's
     float apertureRadius() const; // in scene units
+    // Primary ray of the image point ndc (-1..1, y up) for the aspect (width / height): from the eye (perspective),
+    // or parallel to the view from the plane of the eye moved `back` units behind it (orthographic).
+    void ray(float ndcX, float ndcY, float aspect, float3& origin, float3& dir, float back = 0.0f) const;
+    // Image point (ndc) of p and its depth along the view; false when p is behind a perspective camera.
+    bool project(const float3& p, float aspect, float2& ndc, float* depth = nullptr) const;
+    // Size in scene units of one pixel at p, the image being pixelsHigh pixels high.
+    float pixelSize(const float3& p, float pixelsHigh) const;
+    // Direction from p towards the viewer (orthographic: the opposite of the view direction).
+    float3 toViewer(const float3& p) const;
 };
 
 struct Scene {
@@ -167,7 +205,20 @@ struct Scene {
     Camera camera;               // default camera
     float gridScale = 1.0f;      // grid spacing for MAT_FLAG_GRID
     float unitsPerMeter = 1.0f;  // used for DOF and bevel defaults
+    // Lines of the ground grid (materials with MAT_FLAG_GRID): RGBA8, sRGB colour in the low bytes, opacity in the top
+    // byte; 0 = the default lines (lighter than the ground)
+    uint32_t gridLine = 0;
     uint32_t geometryVersion = 1; // bump when meshes change
+    // Revision of everything per object (transforms, materials, visibility), the materials, the lights and the
+    // environment, kept by the application: 0 (default) = the renderer rebuilds and hashes its per-object data every
+    // frame; nonzero = it reuses them while the value is unchanged (scenes of tens of thousands of objects). An
+    // application that sets it must bump it after every such change.
+    uint32_t objectsVersion = 0;
+    // Raster levels of detail: lods[mesh] = the simpler meshes drawn when the object covers fewer than lodPixels1 /
+    // lodPixels2 pixels (diameter of its bounding sphere on screen). -1 = none. The path tracer always uses the full mesh.
+    struct MeshLod { int lod1 = -1, lod2 = -1; };
+    std::vector<MeshLod> lods;
+    float lodPixels1 = 90.0f, lodPixels2 = 14.0f;
 
     int addMesh(const std::string& n, MeshData m) {
         meshes.push_back(std::move(m));
