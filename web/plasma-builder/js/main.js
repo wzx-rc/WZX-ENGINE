@@ -315,6 +315,7 @@ function renderSteps() {
   $('qualitySel').querySelector('option[value="pt"]').disabled = !vp.canPathTrace;
   document.body.dataset.step = ui.step;
   $('scaleSel').value = String(state.scale);
+  if (ui.mode === 'light') lighting.render();   // aspect clay / texture / filaire changé au clavier (4, 5, 6)
 }
 function renderViews() {
   if (!$('views').children.length) $('views').innerHTML = VIEWS.map((v, i) => `<button type="button" data-view="${i}" aria-label="${tr('Vue', 'View')} ${plasmaT(v.name)}" title="${plasmaT(v.name)}"><img alt=""></button>`).join('');

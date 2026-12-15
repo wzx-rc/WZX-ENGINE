@@ -28,6 +28,7 @@ export function loadLighting() {
 async function hdriThumb(src, name) {
   const loader = /\.exr$/i.test(name) ? new EXRLoader() : /\.hdr$/i.test(name) ? new HDRLoader() : null;
   let w, h, px, float = !!loader;
+  const flip = loader instanceof EXRLoader;   // EXRLoader range les lignes du bas vers le haut
   if (loader) {
     const t = await loader.loadAsync(src);
     ({ width: w, height: h } = t.image);
@@ -51,7 +52,7 @@ async function hdriThumb(src, name) {
   }
   const k = float ? 0.18 / Math.max(1e-4, mean / n) : 1;
   for (let y = 0; y < TH; y++) for (let x = 0; x < TW; x++) {
-    const sx = Math.floor((x + 0.5) / TW * w), sy = Math.floor((y + 0.5) / TH * h), i = (sy * w + sx) * 4, o = (y * TW + x) * 4;
+    const sx = Math.floor((x + 0.5) / TW * w), sy0 = Math.floor((y + 0.5) / TH * h), sy = flip ? h - 1 - sy0 : sy0, i = (sy * w + sx) * 4, o = (y * TW + x) * 4;
     for (let c = 0; c < 3; c++) {
       let v = at(i + c) * k;
       if (float) { v = v / (1 + v); v = v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055; }
