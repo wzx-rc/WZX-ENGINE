@@ -1,9 +1,9 @@
 // PlasmaOrk Builder : l'ork riggé de Maya (assets/ork_boy.glb) comme base, sur lequel on accroche les briques de la
 // bibliothèque (importées avec import.html) par leurs sockets, puis pose, rendu et export STL.
 import * as THREE from 'three';
-import { Viewport, Thumbs, RENDER_DEFAULTS } from './viewport.js';
+import { Viewport, Thumbs, TONEMAPPERS } from './viewport.js';
+import { createLighting } from './lighting.js';
 import { Hold } from './hold.js';
-import { TONEMAPPERS } from './render.js';
 import { TestModel } from './testmodel.js';
 import { OrkModel, SKINS, skinFile } from './riglab/model.js';
 import { scaleOf } from './riglab/rigdef.js';
@@ -17,7 +17,7 @@ import { createPoseMode } from './posemode.js';
 import { createPrintModes } from './cutter/cutter.js';
 import { sfx } from './sfx.js';
 
-// Le path tracing n'est proposé que dans l'app Windows (desktop/ : Electron expose window.plasmaDesktop).
+// App Windows (desktop/ : Electron expose window.plasmaDesktop) : viewport natif DirectX 12, path tracing compris.
 const DESKTOP = !!window.plasmaDesktop;
 const $ = id => document.getElementById(id);
 const ICON = d => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -34,7 +34,7 @@ export function defaultXf() { return { p: [0, 0, 0], r: [0, 0, 0], s: 1, m: [fal
 // morph : morphologie de l'ork, 0 = CLASSIC, 1 = BRUTE ; skin : peau peinte (SKINS de model.js)
 function freshState() { return { placed: {}, pose: null, poseId: 'garde', curl: { L: 1.1, R: 1.1 }, fingers: 'curl', scale: 32, morph: 0, skin: 'green' }; }
 let state = freshState();
-const ui = { mode: 'build', cat: 'weapon', sel: null, tool: 'select', step: 'asm', tab: 'T', rig: false, sockets: true, view: 1, shade: 'resin', quality: 'rt', search: '', lod: 'high', test: false, info: '', theme: savedTheme(), drawer: true };
+const ui = { mode: 'build', cat: 'weapon', sel: null, tool: 'select', step: 'asm', tab: 'T', rig: false, sockets: true, view: 1, shade: 'resin', search: '', lod: 'high', test: false, info: '', theme: savedTheme(), drawer: true };
 const STORE = 'plasmaork.builder';
 try {
   const saved = JSON.parse(localStorage.getItem(STORE) || 'null');
@@ -44,20 +44,26 @@ try {
   if (u.lod) ui.lod = u.lod;
   if (u.mode === 'pose') ui.mode = 'pose';
 } catch { /* stockage indisponible : on part de l'état par défaut */ }
-let renderSet = { ...RENDER_DEFAULTS };
-try { Object.assign(renderSet, JSON.parse(localStorage.getItem('plasmaork.render') || '{}')); if (renderSet.env === 'hdri') renderSet.env = 'studio'; } catch { /* idem */ }
 
 // ---------- 3D ----------
-const vp = new Viewport($('vpCanvas'));
-vp.setRender(renderSet);
+// Rendu natif (PlasmaView, DirectX 12) dans l'app Windows, sinon rendu three.js simple (voir viewport.js).
+const vp = new Viewport($('vpCanvas'), { native: true });
 const thumbs = new Thumbs(160, 200);
-thumbs.mode = renderSet.tonemapper;
 const hold = new Hold(vp);
 let testModel = null;
-if (!DESKTOP) {
-  $('qualitySel').querySelector('option[value="pt"]').remove();
-  $('ptSet').hidden = true;
-}
+// Espace Lighting : HDRI à gauche, réglages du rendu à droite (lighting.js) ; ils valent pour tous les espaces.
+const lighting = createLighting({
+  vp, toast: m => toast(m),
+  root: $('lightSide'), lib: $('lightHdris'),
+  active: () => ui.mode === 'light',
+  shade: () => ui.shade,
+  setShade: v => { ui.shade = v; applyMaterials(); renderSteps(); },
+  changed: () => { renderSteps(); renderInfo(); },
+});
+vp.onNative = (st, msg) => {
+  lighting.render(); renderSteps(); renderInfo();
+  if (st === 'error' && msg) toast(tr(`Rendu natif indisponible : ${msg}`, `Native rendering unavailable: ${msg}`));
+};
 let model = null;          // OrkModel
 let sockets = new Map();   // id -> { id, label, type, local (Matrix4), provider (Object3D), parent? }
 let orkSocketDefs = [];
@@ -305,7 +311,8 @@ function renderSteps() {
   $('shading').querySelectorAll('[data-shade]').forEach(b => b.classList.toggle('on', b.dataset.shade === ui.shade));
   $('texBtn').setAttribute('aria-pressed', String(ui.shade === 'paint'));
   $('skinChips').hidden = ui.shade !== 'paint';
-  $('qualitySel').value = ui.quality;
+  $('qualitySel').value = vp.settings.quality;
+  $('qualitySel').querySelector('option[value="pt"]').disabled = !vp.canPathTrace;
   document.body.dataset.step = ui.step;
   $('scaleSel').value = String(state.scale);
 }
@@ -344,7 +351,8 @@ function renderCustomize() {
   $('curSocket').textContent = s ? 'socket_' + s.id.replace('>', '.') : '';
   $('removeBtn').disabled = !r;
   document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-selected', String(b.dataset.tab === ui.tab)));
-  for (const t of ['T', 'P', 'V']) $('pane-' + t).hidden = ui.tab !== t;
+  if (ui.tab === 'V') ui.tab = 'T';
+  for (const t of ['T', 'P']) $('pane-' + t).hidden = ui.tab !== t;
   if (r) {
     const xf = p.xf;
     $('xf').innerHTML = XF_ROWS.map(([lab, ax, k, i, min, max, step]) => {
@@ -371,31 +379,13 @@ function renderPrintInfo() {
   renderInfo();
   $('asmInfo').textContent = `${Math.round(t / 1000)}k triangles`;
 }
-const QUALITY = { rt: tr('Temps réel', 'Real time'), hq: tr('Haute qualité', 'High quality'), bhq: 'HQ BrickIt', pt: 'Path tracing' };
+const QUALITY = { rt: tr('Temps réel', 'Real time'), hq: 'HQ ray tracing', pt: 'Path tracing' };
+// Info du viewport : moteur, qualité, transformée (et images / seconde ou échantillons du natif).
 function renderInfo() {
-  const s = vp.settings;
-  let q = QUALITY[ui.quality];
-  if (ui.quality === 'bhq' && vp.gi) q += ` · GI ${vp.gi.stats.state}`;
-  if (ui.quality === 'pt') q += vp.ptLoading ? tr(' · chargement…', ' · loading…') : vp.spp ? ` · ${Math.floor(vp.spp)} spp` : tr(' · préparation…', ' · preparing…');
-  $('vpInfo').textContent = `${q} · ${TONEMAPPERS[s.tonemapper].name}\n${ui.info || ''}`;
-}
-const R_FMT = { ev: v => (v > 0 ? '+' : '') + (+v).toFixed(1) + ' EV', vignette: v => (+v).toFixed(2), envIntensity: v => (+v).toFixed(2), envRotation: v => Math.round(v * 180 / Math.PI) + '°', bounces: v => v, filterGlossy: v => (+v).toFixed(2), giStrength: v => (+v).toFixed(2), aoStrength: v => (+v).toFixed(2), aoRadius: v => (+v).toFixed(2) };
-function renderRenderPanel() {
-  const s = vp.settings;
-  $('renderSet').querySelectorAll('[data-r]').forEach(el => { const k = el.dataset.r; if (el.type === 'checkbox') el.checked = !!s[k]; else el.value = String(s[k]); });
-  $('renderSet').querySelectorAll('[data-o]').forEach(o => { o.textContent = R_FMT[o.dataset.o](s[o.dataset.o]); });
-  $('bhqSet').hidden = ui.quality !== 'bhq';
-  const hdriOpt = $('renderSet').querySelector('option[value="hdri"]');
-  hdriOpt.disabled = !vp.studio.hdri;
-  hdriOpt.textContent = vp.studio.hdri ? 'HDRI · ' + vp.studio.hdri.name : tr('HDRI (à charger)', 'HDRI (to load)');
-}
-function setRender(patch) {
-  vp.setRender(patch);
-  renderSet = { ...vp.settings };
-  thumbs.mode = renderSet.tonemapper;
-  try { localStorage.setItem('plasmaork.render', JSON.stringify(renderSet)); } catch { /* ignoré */ }
-  renderRenderPanel();
-  renderInfo();
+  const s = vp.settings, st = vp.stats;
+  let q = vp.backend === 'native' ? 'DX12 · ' + QUALITY[s.quality] : QUALITY[s.quality === 'pt' ? 'hq' : s.quality] + ' (three.js)';
+  if (vp.backend === 'native' && st) q += s.quality === 'pt' ? ` · ${st.spp} / ${st.max} spp` : ` · ${Math.round(st.fps)} fps`;
+  $('vpInfo').textContent = `${q} · ${TONEMAPPERS[+s.tonemapper]?.name || ''}\n${ui.info || ''}`;
 }
 function renderOrk() {
   $('lodSel').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.lod === ui.lod)));
@@ -450,7 +440,7 @@ function renderPoses() {
   $('poseName').textContent = list.find(p => p.id === state.poseId)?.name || '';
 }
 function renderAll() {
-  renderRail(); renderLibrary(); renderSteps(); renderViews(); renderPins(); renderCustomize(); renderOrk(); renderAssembly(); renderPoses(); renderRenderPanel();
+  renderRail(); renderLibrary(); renderSteps(); renderViews(); renderPins(); renderCustomize(); renderOrk(); renderAssembly(); renderPoses(); lighting.render();
   scheduleFigureThumbs();
 }
 
@@ -486,16 +476,11 @@ function removeAt(sid) {
   commit();
   renderAll();
 }
-function renderGIInfo() {
-  const g = vp.gi;
-  $('giInfo').textContent = g ? tr(`${g.count} sondes (${g.dims.x}×${g.dims.y}×${g.dims.z}) · ${g.stats.state}`, `${g.count} probes (${g.dims.x}×${g.dims.y}×${g.dims.z}) · ${g.stats.state}`) : '';
-}
 function setStep(step) {
   ui.step = step;
   if (step === 'lib') { ui.sockets = true; ui.rig = false; $('searchInput').focus(); }
   if (step === 'asm') { ui.sockets = true; ui.rig = false; ui.tab = 'T'; }
   if (step === 'pose') { ui.sockets = false; ui.rig = true; }
-  if (step === 'render') { ui.sockets = false; ui.rig = false; ui.tab = 'V'; if (ui.quality === 'rt') setQuality('hq'); }
   if (skel) skel.visible = ui.rig && ui.mode !== 'pose';
   renderSteps(); renderPins(); renderCustomize();
 }
@@ -566,6 +551,16 @@ function setMode(mode) {
   }
   printModes?.leave();
   syncUndo();
+  // Lighting : la figurine telle qu'elle est (pose comprise), sans gizmo ni sélection ; réglages à droite
+  if (mode === 'light') {
+    if (hold.active) hold.cancel();
+    vp.gizmo.detach();
+    setSelected(null);
+    poseMode.leave();
+    if (skel) skel.visible = false;
+    lighting.refresh();
+    return;
+  }
   if (mode === 'pose') {
     if (hold.active) hold.cancel();
     vp.gizmo.detach();
@@ -590,9 +585,9 @@ function poseEdited(final) {
 }
 
 function setQuality(q) {
-  ui.quality = q;
-  vp.setQuality(q).then(renderInfo, err => { console.error(err); toast('Path tracing indisponible : ' + (err.message || err)); setQuality('hq'); });
-  renderSteps(); renderPrintInfo(); renderRenderPanel();
+  if (q === 'pt' && !vp.canPathTrace) q = 'hq';
+  lighting.apply({ quality: q });
+  renderSteps(); renderInfo();
 }
 function toast(msg) {
   const t = $('toast'); t.textContent = msg; t.classList.add('show');
@@ -759,39 +754,32 @@ vp.onFocus = () => {
 };
 $('socketsBtn').addEventListener('click', () => { ui.sockets = !ui.sockets; renderSteps(); renderPins(); });
 $('rigBtn').addEventListener('click', () => { ui.rig = !ui.rig; if (skel) skel.visible = ui.rig && ui.mode !== 'pose'; renderSteps(); });
-$('lightBtn').addEventListener('click', () => vp.rotateLight());
-// Shift + clic droit glissé dans le viewport (viewport.js) : le panneau Rendu suit l'angle de la lumière.
-$('vpCanvas').addEventListener('plasma-light', () => renderRenderPanel());
+$('lightBtn').addEventListener('click', () => { lighting.apply({ envRotation: (vp.settings.envRotation + Math.PI / 4) % (Math.PI * 2) }); });
+// Shift + clic droit glissé dans le viewport (viewport.js) : le panneau Lighting suit l'angle de l'HDRI.
+$('vpCanvas').addEventListener('plasma-light', () => lighting.apply({ envRotation: vp.settings.envRotation }));
 $('texBtn').addEventListener('click', () => { ui.shade = ui.shade === 'paint' ? 'resin' : 'paint'; applyMaterials(); renderSteps(); });
 $('fullBtn').addEventListener('click', () => { const el = $('vp'); if (document.fullscreenElement) document.exitFullscreen(); else el.requestFullscreen?.(); });
 $('qualitySel').addEventListener('change', e => setQuality(e.target.value));
-$('scaleSel').addEventListener('change', e => { state.scale = +e.target.value; applyScale(); vp.configurePT(); commit(); renderPrintInfo(); });
+$('scaleSel').addEventListener('change', e => { state.scale = +e.target.value; applyScale(); commit(); renderPrintInfo(); });
 $('morphIn').addEventListener('input', e => { state.morph = +e.target.value; applyMorph(); renderMorph(); });
-$('morphIn').addEventListener('change', () => { vp.configurePT(); commit(); renderPrintInfo(); });
+$('morphIn').addEventListener('change', () => { commit(); renderPrintInfo(); });
 $('morphSet').addEventListener('click', e => {
   const b = e.target.closest('[data-morph]');
   if (!b) return;
-  state.morph = +b.dataset.morph; applyMorph(); renderMorph(); vp.configurePT(); commit(); renderPrintInfo();
+  state.morph = +b.dataset.morph; applyMorph(); renderMorph(); commit(); renderPrintInfo();
 });
 document.addEventListener('click', e => { const b = e.target.closest('[data-skin]'); if (b) setSkin(b.dataset.skin); });
-$('renderSet').addEventListener('input', e => {
-  const el = e.target, k = el.dataset.r;
-  if (!k) return;
-  if (k === 'env' && el.value === 'hdri' && !vp.studio.hdri) { $('hdriInput').click(); return; }
-  setRender({ [k]: el.type === 'checkbox' ? el.checked : (k === 'env' ? el.value : +el.value) });
-});
-$('hdriBtn').addEventListener('click', () => $('hdriInput').click());
 // Scène de test du rendu : le Grot Bomber texturé à la place de la figurine.
 $('sceneSel').addEventListener('change', async e => {
   const test = e.target.value !== 'builder';
   testModel?.root?.removeFromParent();
   ui.test = test;
-  $('texBtn').hidden = !test;
+  $('testTexBtn').hidden = !test;
   if (test) {
     testModel ||= new TestModel(vp, eyeUnits(), 'grot');
     toast('Chargement du modèle test…');
     try { await testModel.load(DESKTOP); }
-    catch (err) { console.error(err); toast('Modèle test introuvable'); e.target.value = 'builder'; ui.test = false; $('texBtn').hidden = true; model.root.visible = true; return; }
+    catch (err) { console.error(err); toast('Modèle test introuvable'); e.target.value = 'builder'; ui.test = false; $('testTexBtn').hidden = true; model.root.visible = true; return; }
     if (!ui.test) return;
     vp.scene.add(testModel.root);
     if (testModel.maps[1001] && ui.shade !== 'paint') { ui.shade = 'paint'; applyMaterials(); renderSteps(); }
@@ -809,7 +797,7 @@ $('sceneSel').addEventListener('change', async e => {
   vp.frameObject(target, new THREE.Vector3(0.55, 0.2, 1));
   renderInfo();
 });
-$('texBtn').addEventListener('click', () => $('texInput').click());
+$('testTexBtn').addEventListener('click', () => $('texInput').click());
 $('texInput').addEventListener('change', async e => {
   const f = e.target.files[0];
   e.target.value = '';
@@ -820,14 +808,6 @@ $('texInput').addEventListener('change', async e => {
     testModel.refresh();
     toast(tr(`${f.name} appliquée (UDIM ${udim})`, `${f.name} applied (UDIM ${udim})`));
   } catch (err) { console.error(err); toast(tr(`Impossible de lire ${f.name}`, `Couldn't read ${f.name}`)); }
-});
-$('hdriInput').addEventListener('change', async e => {
-  const f = e.target.files[0];
-  e.target.value = '';
-  if (!f) { renderRenderPanel(); return; }
-  toast(tr(`Chargement de ${f.name}…`, `Loading ${f.name}…`));
-  try { await vp.setHDRI(f); setRender({}); toast(tr(`HDRI ${f.name} chargé${vp.studio.hdri.sun ? ' (soleil extrait en lumière ombrée)' : ''}`, `HDRI ${f.name} loaded${vp.studio.hdri.sun ? ' (sun extracted as a shadowed light)' : ''}`)); }
-  catch (err) { console.error(err); toast(tr(`Impossible de lire ${f.name}`, `Couldn't read ${f.name}`)); renderRenderPanel(); }
 });
 $('gridChk').addEventListener('change', e => { vp.grid.visible = e.target.checked; });
 $('baseChk').addEventListener('change', e => { if (inst.base) inst.base.holder.visible = e.target.checked; renderPrintInfo(); });
@@ -947,7 +927,7 @@ vp.onFrame = dt => {
   hold.update(dt, applySquash);
   poseMode?.update();
   printModes?.update(dt);
-  if ((ui.quality === 'pt' || ui.quality === 'bhq') && (infoT += dt) > 0.25) { infoT = 0; renderInfo(); renderGIInfo(); }
+  if (vp.backend === 'native' && (infoT += dt) > 0.5) { infoT = 0; renderInfo(); }
   if (!model || $('pins').hidden || ui.mode !== 'build') return;
   const el = $('vp'), w = el.clientWidth, h = el.clientHeight;
   for (const b of $('pins').children) {
@@ -991,10 +971,10 @@ document.addEventListener('visibilitychange', async () => {
 
 // ---------- démarrage ----------
 applyTheme(ui.theme);
-{ const q = new URLSearchParams(location.search).get('mode'); if (['pose', 'build', 'cut', 'export'].includes(q)) ui.mode = q; }
+{ const q = new URLSearchParams(location.search).get('mode'); if (['pose', 'build', 'light', 'cut', 'export'].includes(q)) ui.mode = q; }
 document.body.dataset.mode = ui.mode;
 renderNavMode();
-renderSteps(); renderViews(); renderOrk(); renderPoses(); renderRenderPanel(); syncUndo();
+renderSteps(); renderViews(); renderOrk(); renderPoses(); lighting.render(); syncUndo();
 try {
   const [m] = await Promise.all([
     OrkModel.load('assets/ork_boy.glb', e => { if (e.total) $('loading').style.setProperty('--p', (e.loaded / e.total * 100).toFixed(0) + '%'); }),

@@ -123,7 +123,7 @@ export function createNavUI(vp) {
     ndc.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
     ray.setFromCamera(ndc, cam);
     const meshes = [];
-    vp.scene.traverseVisible(o => { if (o.isMesh && !o.userData.helper && !o.userData.rasterOnly && o !== vp.ptFloor) meshes.push(o); });
+    vp.scene.traverseVisible(o => { if (o.isMesh && !o.userData.helper && !o.userData.rasterOnly) meshes.push(o); });
     const hit = ray.intersectObjects(meshes, false)[0];
     if (!hit) return;
     const d = hit.point.clone().sub(ctl.target);

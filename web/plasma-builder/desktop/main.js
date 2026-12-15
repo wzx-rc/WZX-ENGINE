@@ -1,5 +1,6 @@
-// Plasma Orks Builder pour Windows : fenêtre Electron qui sert le builder depuis app:// (modules ES, hors ligne),
-// GPU dédié demandé pour le path tracing.
+// Plasma Orks Builder pour Windows : fenêtre Electron qui sert le builder depuis app:// (modules ES, hors ligne).
+// Le viewport du Builder est rendu par PlasmaView.exe (moteur natif DirectX 12, voir native.js), dessiné sous la page :
+// la fenêtre est alors transparente et la page laisse un trou à la place du viewport.
 const { app, BrowserWindow, protocol, net, shell, Menu, ipcMain } = require('electron');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -17,6 +18,8 @@ app.commandLine.appendSwitch('ignore-gpu-blocklist');
 protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }]);
 
 const ROOT = path.join(__dirname, 'app');
+const { setupNative, nativeAvailable } = require('./native');
+const NATIVE = nativeAvailable();
 let mainWin = null;
 const bridge = EDITION === 'dev'
   ? require('./bridge').setupBridge({ getWindow: () => mainWin, importerUrl: 'app://builder/import.html', version: pkg.version, edition: EDITION })
@@ -26,14 +29,16 @@ if (!bridge) app.on('second-instance', () => { if (mainWin) { if (mainWin.isMini
 function createWindow() {
   const win = new BrowserWindow({
     width: 1600, height: 1000, minWidth: 1100, minHeight: 700,
-    backgroundColor: '#0e0f11', title: 'Plasma Orks Builder', autoHideMenuBar: true,
+    backgroundColor: NATIVE ? '#00000000' : '#0e0f11', title: 'Plasma Orks Builder', autoHideMenuBar: true,
+    // viewport natif sous la page : la page doit pouvoir laisser voir ce qu'il y a derrière elle
+    transparent: NATIVE,
     icon: path.join(__dirname, 'app', 'assets', 'icon', 'plasma-orks.ico'),
     // Barre de titre maison (dessinée par la page, voir js/chrome.js), boutons réduire / agrandir / fermer
     // compris (icônes Recraft) : pas de barre ni de boutons natifs, la fenêtre reste redimensionnable.
     titleBarStyle: 'hidden',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true,
-      additionalArguments: ['--plasma-edition=' + EDITION, '--plasma-version=' + pkg.version],
+      additionalArguments: ['--plasma-edition=' + EDITION, '--plasma-version=' + pkg.version, '--plasma-native=' + (NATIVE ? '1' : '0')],
     },
   });
   mainWin = win;
@@ -59,6 +64,7 @@ ipcMain.on('win:close', e => BrowserWindow.fromWebContents(e.sender)?.close());
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
+  setupNative({ root: ROOT });
   protocol.handle('app', req => {
     const rel = decodeURIComponent(new URL(req.url).pathname);
     const file = path.normalize(path.join(ROOT, rel));

@@ -13,6 +13,20 @@ const api = {
     onState: cb => ipcRenderer.on('win:state', (_e, maximized) => cb(!!maximized)),
   },
 };
+// Viewport natif (native.js) : la page lui envoie la scène, il renvoie ses événements. pathFor : chemin d'un fichier
+// choisi par l'utilisateur (HDRI chargé directement par le moteur natif).
+if (arg('native') === '1') {
+  api.native = {
+    available: true,
+    start: () => ipcRenderer.invoke('native:start'),
+    send: (head, payload) => ipcRenderer.send('native:send', head, payload || null),
+    onEvent: cb => ipcRenderer.on('native:event', (_e, ev) => cb(ev)),
+    hdris: () => ipcRenderer.invoke('native:hdris'),
+    pathFor: file => webUtils.getPathForFile(file),
+  };
+} else {
+  api.pathFor = file => webUtils.getPathForFile(file);
+}
 if (edition === 'dev') {
   api.maya = {
     // fichiers d'une brique envoyée depuis Maya : { name, manifest, files: [{ name, data: Uint8Array }] } ou { error }

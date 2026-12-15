@@ -635,3 +635,51 @@ button.big { min-height: 46px; display: flex; align-items: center; justify-conte
 .eprog { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--text2); }
 .eprog b { height: 6px; border-radius: 3px; background: var(--bar); overflow: hidden; }
 .eprog i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .25s; }
+
+/* ===================== Espace Lighting (mode « light » de la page Builder) ===================== */
+.lightlib, .lightside { display: none; }
+body[data-mode="light"] .libbox > :not(.lightlib):not(.libbox-grip),
+body[data-mode="light"] :is(#equip, #pins, #steps, #vpSteps, #drawerOpen, #socketsBtn, #rigBtn, #lodSel, #shading .lodhud),
+body[data-mode="light"] .vp-foot-left label:not(:first-child),
+body[data-mode="light"] .tools,
+body[data-mode="light"] .row-bottom,
+body[data-mode="light"] .rightcol > .panel:not(#lightSide) { display: none !important; }
+body[data-mode="light"] #lightLib, body[data-mode="light"] #lightSide { display: flex !important; }
+.ui-atelier body[data-mode="light"] .lightlib { width: 340px; flex: none; background: #121418; border-right: 1px solid var(--line); padding: 16px 14px; }
+.lightlib { flex: 1 1 auto; min-height: 0; flex-direction: column; gap: 10px; }
+.lightlib .panel-head h2 { font-size: 26px; }
+.lightlib h3 { margin: 6px 0 0; font: 700 14px/1.2 'Barlow Condensed', sans-serif; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
+.lighthdris { flex: 1 1 auto; min-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 2px; }
+.lh-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.lh-card { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 6px; border-radius: 8px; border: 1px solid var(--line2); background: var(--raised); color: var(--text2); text-align: left; font-size: 12px; }
+.lh-card:hover { border-color: var(--line); color: var(--text); }
+.lh-card[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-bg); color: var(--text); }
+.lh-card img, .lh-ph { width: 100%; aspect-ratio: 2 / 1; border-radius: 5px; object-fit: cover; display: block; background: #1a1c21; }
+.lh-ph.sky { background: linear-gradient(#5d88c9, #a9c4e6 55%, #6d655c 56%, #3a3733); }
+.lh-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lh-del { position: absolute; top: 8px; right: 8px; width: 22px; height: 22px; display: grid; place-items: center; border-radius: 50%; background: rgba(14,15,18,.85); color: var(--text); font-size: 15px; line-height: 1; opacity: 0; }
+.lh-card:hover .lh-del, .lh-del:focus { opacity: 1; }
+.lightside { flex-direction: column; gap: 10px; overflow-y: auto; }
+.lset { display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; }
+.lset [data-lshow][hidden], .lset[hidden], .lrow[hidden] { display: none !important; }
+.lset > label:not(.check):not(.color), .lset .lset > label:not(.check):not(.color) { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; align-items: center; color: var(--text2); }
+.lset label > input[type=range], .lset label > select { grid-column: 1 / -1; width: 100%; }
+.lset input[type=range] { accent-color: var(--accent); }
+.lset select { height: 32px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--line2); background: var(--raised); color: var(--text); }
+.lset output { color: var(--text); font-variant-numeric: tabular-nums; }
+.lset h3 { margin: 6px 0 0; font: 700 15px/1.2 'Barlow Condensed', sans-serif; letter-spacing: .04em; text-transform: uppercase; color: var(--text2); display: flex; gap: 8px; align-items: baseline; }
+.lset h3 .small { font: 500 11.5px/1.2 Inter, sans-serif; text-transform: none; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lset label.color { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text2); }
+.lset input[type=color] { width: 44px; height: 26px; padding: 0 2px; border-radius: 6px; border: 1px solid var(--line2); background: var(--raised); }
+.lrow { display: flex; gap: 14px; }
+.lrow > label { flex: 1; }
+#lightEngine { margin: -4px 0 0; }
+
+/* ===================== Viewport natif (app Windows) : la page laisse voir le rendu DX12 sous le viewport ===================== */
+html.native-vp, html.native-vp body { background: transparent !important; }
+html.native-vp body::before { content: ''; position: fixed; inset: 0; z-index: -1; background: var(--bg); clip-path: var(--vp-hole-page, none); pointer-events: none; }
+html.native-vp .viewport-panel { background: transparent !important; position: relative; isolation: isolate; }
+html.native-vp .viewport-panel::before { content: ''; position: absolute; inset: 0; z-index: -1; border-radius: inherit; background: #111214; clip-path: var(--vp-hole-panel, none); pointer-events: none; }
+html.native-vp.ui-atelier .viewport-panel::before { background: radial-gradient(ellipse at 50% 42%, #1b1d22 0%, #121316 55%, #0c0d0f 100%); }
+html.native-vp .vp { background: transparent !important; }
+html.native-vp .vp::backdrop { background: transparent; }

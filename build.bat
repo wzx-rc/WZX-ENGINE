@@ -102,7 +102,7 @@ rem drawn under its page; no editor UI
 if not exist build\obj\plasmaview mkdir build\obj\plasmaview
 del /q build\obj\plasmaview\*.obj 2>nul
 cl %CFLAGS% /c src\plasmaview\*.cpp /Fo:build\obj\plasmaview\ || exit /b 1
-link /nologo /OUT:%OUT%\PlasmaView.exe build\obj\plasmaview\*.obj build\lib\vp3d.lib %DLSSLIB% d3d12.lib dxgi.lib d3dcompiler.lib windowscodecs.lib user32.lib gdi32.lib ole32.lib shell32.lib shcore.lib dwmapi.lib /SUBSYSTEM:WINDOWS || exit /b 1
+link /nologo /OUT:%OUT%\PlasmaView.exe build\obj\plasmaview\*.obj build\lib\vp3d.lib %DLSSLIB% d3d12.lib dxgi.lib d3dcompiler.lib windowscodecs.lib user32.lib gdi32.lib ole32.lib shell32.lib shcore.lib comdlg32.lib dwmapi.lib /SUBSYSTEM:WINDOWS || exit /b 1
 if /i "%1"=="plasmaview" (
     echo Build OK: %OUT%\PlasmaView.exe
     exit /b 0

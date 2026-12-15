@@ -1,4 +1,4 @@
-// Rig Lab : pose de l'ork riggé importé de Maya. Même viewport que le builder (viewport.js / render.js).
+// Rig Lab : pose de l'ork riggé importé de Maya. Même viewport que le builder (viewport.js, rendu three.js simple).
 // - clic sur la figurine : l'os dont l'influence domine sous la souris (lu dans les poids du low) ;
 // - outil Rotation (R ou E) : gizmo de rotation locale sur l'os ; outil IK (W) : on déplace la main ou le pied,
 //   bras / jambe suivent (IK deux os, le coude garde son côté, la main garde son orientation) ;
@@ -22,8 +22,6 @@ const STORE = MY_POSES;
 const HIPS = B.hips;
 
 const vp = new Viewport($('vpCanvas'));
-// Comme le builder : le path tracing n'est proposé que dans l'app Windows (desktop/).
-if (!window.plasmaDesktop) $('qualitySel').querySelector('option[value="pt"]').remove();
 vp.controls.target.set(0, 1.0, 0);
 let model = null;
 let studio = null;   // sockets et meshes (studio.js)
@@ -386,7 +384,6 @@ function toggleWeights() {
 }
 $('bonesBtn').addEventListener('click', toggleBones);
 $('weightsBtn').addEventListener('click', toggleWeights);
-$('qualitySel').addEventListener('change', e => vp.setQuality(e.target.value));
 
 // ---------------------------------------------------------------- mains, miroir, poses
 for (const side of ['L', 'R']) {

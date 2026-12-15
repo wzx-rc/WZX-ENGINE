@@ -234,6 +234,19 @@
     'Clique la boule d\'un socket (ou la liste). W : déplacer, E : tourner. La flèche est l\'axe Y : le haut de la brique, le manche d\'une arme modélisée debout dans Maya. Le réglage est relatif au joint et sert au Builder.': 'Click a socket ball (or the list). W: move, E: rotate. The arrow is the Y axis: the top of the brick, the handle of a weapon modeled upright in Maya. The setting is relative to the joint and is used by the Builder.',
     'Glisse un OBJ exporté de Maya sur un slot (cm, Y en haut, l\'ork à sa place). Il remplace ce maillage et suit le même rig : poids repris du maillage d\'origine. Les sockets et les poses restent. « Exporter OBJ » donne la référence à reprendre dans Maya.': 'Drop an OBJ exported from Maya on a slot (cm, Y up, the ork in place). It replaces that mesh and follows the same rig: weights come from the original mesh. Sockets and poses stay. "Export OBJ" gives the reference to rework in Maya.',
     'Annulaire': 'Ring', 'Auriculaire': 'Pinky', 'Repos': 'Rest', 'Garde': 'Guard', 'Charge': 'Charge', 'Waaagh !': 'Waaagh!', 'Tir': 'Shooting',
+    // ---------------------------------------------------------------- espace Lighting, viewport natif
+    'Charger…': 'Load…', 'Charger un HDRI (.hdr, .exr, .jpg, .png)': 'Load an HDRI (.hdr, .exr, .jpg, .png)',
+    'Clic : éclairer la scène avec cet HDRI. Glisse un fichier .hdr ou .exr ici pour l\'ajouter. Maj + clic droit glissé dans la vue : tourner l\'HDRI.': 'Click: light the scene with this HDRI. Drop a .hdr or .exr file here to add it. Shift + right drag in the view: rotate the HDRI.',
+    'Défaut': 'Default', 'Remettre les réglages de lumière par défaut (garde l\'HDRI et la qualité)': 'Reset the lighting settings (keeps the HDRI and the quality)',
+    'Échantillons': 'Samples', 'Aspect': 'Look', 'Couleur du clay': 'Clay color',
+    'Soleil de l\'HDRI en lumière ombrée': 'HDRI sun as a shadowed light', 'Fond': 'Background', 'Uni': 'Solid', 'Dégradé': 'Gradient',
+    'Haut': 'Top', 'Bas': 'Bottom', 'Sol': 'Floor', 'Aucun': 'None', 'Couleur du sol': 'Floor color', 'Rugosité': 'Roughness',
+    'Grey ball et chrome ball': 'Grey ball and chrome ball', 'Côté des balls': 'Balls side', 'À gauche': 'Left', 'À droite': 'Right', 'Taille': 'Size',
+    'Occlusion ambiante': 'Ambient occlusion', 'Rayon d\'occlusion': 'Occlusion radius', 'Modèle': 'Model',
+    'Intégrés': 'Built-in', 'Mes HDRI': 'My HDRIs', 'Ciel procédural': 'Procedural sky', 'Retirer de la liste': 'Remove from the list',
+    'Rendu simple (three.js)': 'Simple rendering (three.js)', 'Démarrage du rendu natif…': 'Starting native rendering…', 'Chargement…': 'Loading…',
+    'Réglages de lumière remis par défaut': 'Lighting settings reset',
+
     // ---------------------------------------------------------------- Cutter et Export
     'Préparer et exporter les STL (espace Export)': 'Prepare and export the STLs (Export space)',
     'Préparer l\'impression (Cutter)': 'Prepare for printing (Cutter)',

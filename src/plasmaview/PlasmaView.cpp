@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -161,10 +162,32 @@ void readerThread() {
         if (hdr[1] && !readAll(in, m.data.data(), hdr[1])) break;
         if (!Json::parse(text, m.head) || m.head.type != Json::Object) { emitError("en-tête illisible"); continue; }
         if (m.head["cmd"].str() == "texture") {
+            // image encodée (jpg, png : décodée par WIC) ou pixels RGBA8 bruts (raw, w, h) ; flipY comme three.js
+            // (la première ligne de l'image est alors en bas : v = 0 en bas de l'image)
             auto t = std::make_shared<Texture>();
             t->name = m.head["id"].str();
             std::string err;
-            if (decodeImage(m.data.data(), m.data.size(), *t, (uint32_t)m.head["max"].num(4096), err)) m.tex = t;
+            bool ok = false;
+            if (m.head["raw"].type == Json::Bool && m.head["raw"].b) {
+                const uint32_t w = (uint32_t)m.head["w"].num(), h = (uint32_t)m.head["h"].num();
+                ok = w && h && m.data.size() >= (size_t)w * h * 4;
+                if (ok) { t->width = w; t->height = h; t->rgba.assign(m.data.begin(), m.data.begin() + (size_t)w * h * 4); }
+                else err = "pixels incomplets";
+            } else {
+                ok = decodeImage(m.data.data(), m.data.size(), *t, (uint32_t)m.head["max"].num(4096), err);
+            }
+            if (ok && m.head["flipY"].type == Json::Bool && m.head["flipY"].b) {
+                const size_t row = (size_t)t->width * 4;
+                std::vector<uint8_t> tmp(row);
+                for (uint32_t y = 0; y < t->height / 2; ++y) {
+                    uint8_t* a = t->rgba.data() + y * row;
+                    uint8_t* b = t->rgba.data() + (t->height - 1 - y) * row;
+                    std::memcpy(tmp.data(), a, row);
+                    std::memcpy(a, b, row);
+                    std::memcpy(b, tmp.data(), row);
+                }
+            }
+            if (ok) m.tex = t;
             else emitError("texture " + t->name + " : " + err);
             m.data.clear();
             m.data.shrink_to_fit();
@@ -350,7 +373,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         plasma::ViewSettings s = ps.settings();
         s.quality = v.opt.quality;
         s.lookdevBalls = true;
-        s.background = "cyclo";
+        s.ground = "cyclo";
         ps.setSettings(s);
     }
     uint32_t hdriToken = 1;

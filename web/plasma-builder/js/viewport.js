@@ -1,20 +1,23 @@
-// Viewport réaliste, repris du renderer Viewport3D (voir render.js) :
-// - Temps réel : PBR raster, ombres Poisson, MSAA 4x, rendu HDR puis passe Tonemap (exposition, vignettage,
-//   ACES / AgX / AgX Punchy / Standard, contour de sélection) ;
-// - Haute qualité : même chose en plus fin (résolution, carte d'ombre) ;
-// - HQ BrickIt : la haute qualité plus l'imitation WebGL du mode HQ de BrickIt natif (hqgi.js) : GI douce par sondes,
-//   occlusion HDRI des reflets, SSAO ;
-// - Path tracing : rendu progressif (pathtrace.js), le raster sert d'aperçu pendant les changements.
-// Les aides (gizmo, grille, visor de la pièce en main) sont dessinées après le tonemapping, testées contre la
-// profondeur de la scène.
+// Viewport du Plasma Builder.
+// - Rendu natif (app Windows, Builder) : PlasmaView.exe, le moteur vp3d de WZX ENGINE (DirectX 12 + ray tracing), est
+//   dessiné sous la page. three.js ne dessine plus que les aides (gizmo, contrôleurs, grille, pièce en main), testées
+//   contre la profondeur des surfaces, et garde la sélection à la souris. La scène part au natif par nativeview.js.
+//   Qualités : temps réel (raster, SSAO), HQ (raster + ombres, occlusion et reflets tracés), path tracing.
+// - Rendu simple (Rig Lab, Importer, navigateur, ou si le natif manque) : three.js standard, environnement, une
+//   lumière ombrée, mêmes fonds, sol, cyclo et LookDev balls.
+// Les réglages (espace Lighting) sont les mêmes pour les deux : HDRI et sa rotation, intensité, fond uni / dégradé /
+// HDRI, sol / cyclo, LookDev balls (grise et chrome), exposition, transformée, vignettage, occlusion.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
+import { EXRLoader } from 'three/addons/loaders/EXRLoader.js';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import { MayaGizmo } from './gizmo.js';
 import { createNavUI } from './navui.js';
-import { Post, Studio } from './render.js';
-import { PathTrace } from './pathtrace.js';
-import { SoftGI, SSAO, HQ_UNIFORMS, hookMaterial } from './hqgi.js';
+import { NativeSync, isNativeSurface } from './nativeview.js';
 
+// Clay : la résine grise du builder (sa couleur se règle dans l'espace Lighting).
 const RESIN = { color: 0x8f9297, roughness: 0.56, metalness: 0, clearcoat: 0.12, clearcoatRoughness: 0.55 };
 const PAINT = {
   skin: { color: 0x5b7a37, roughness: 0.62, metalness: 0, sheen: 0.3, sheenColor: 0x9fbf6a },
@@ -28,44 +31,179 @@ const PAINT = {
   imported: { color: 0x8f9297, roughness: 0.56, metalness: 0 },
 };
 
-export const RENDER_DEFAULTS = {
-  tonemapper: 0, ev: 0, vignette: 0.12,
-  env: 'studio', envIntensity: 1, envRotation: 0, envVisible: false, studioLights: true,
-  bounces: 6, filterGlossy: 0, denoise: true, dof: false, fStop: 11,
-  giStrength: 1, giFreeze: true, aoStrength: 0.6, aoRadius: 0.08,
-};
+export const TONEMAPPERS = [{ name: 'ACES' }, { name: 'AgX' }, { name: 'AgX Punchy' }, { name: 'Standard' }];
+export const QUALITIES = ['rt', 'hq', 'pt'];
 
+// Réglages de l'espace Lighting (enregistrés dans plasmaork.lighting). hdri : 'sky' (ciel procédural), 'app:<fichier>'
+// (HDRI fournis avec l'app) ou 'file:<chemin>' (fichier chargé par l'utilisateur).
+export const LIGHT_DEFAULTS = {
+  quality: 'rt',
+  hdri: '', envIntensity: 1, envRotation: 0, envSun: true,
+  background: 'solid', bgColor: '#1b1d21', bgColor2: '#08090a',
+  ground: 'floor', groundColor: '#5a5c60', groundRoughness: 0.7,
+  lookdevBalls: false, ballsSide: 'right', ballsScale: 1,
+  clayColor: '#8f9297',
+  ev: 0, tonemapper: 0, vignette: 0.12, ao: true, aoRadius: 0.05,
+  samples: 1024, bounces: 6, denoise: true,
+};
+export const RENDER_DEFAULTS = LIGHT_DEFAULTS;
+
+// '#rrggbb' -> sRGB 0..1 (le natif fait lui-même le passage en linéaire et l'inverse de la transformée pour le fond)
+const srgb = hex => { const n = parseInt(String(hex || '#000000').slice(1), 16) || 0; return [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255]; };
+const DEPTH_ONLY = new THREE.MeshBasicMaterial({ colorWrite: false });
 const BLACK = new THREE.MeshBasicMaterial({ color: 0x000000 });
 const WHITE = new THREE.MeshBasicMaterial({ color: 0xffffff });
 
+// Fond studio courbe : sol devant, quart de cercle, mur derrière (même profil que le natif).
+function cycloGeometry(h) {
+  const W = 40, F = 4 * h, B = 2.2 * h, r = 1.3 * h, H = 6 * h, N = 28;
+  const prof = [[F, 0, 0, 1]];
+  for (let k = 0; k <= N; k++) { const a = 0.5 * Math.PI * k / N; prof.push([-B + r - r * Math.sin(a), r - r * Math.cos(a), Math.sin(a), Math.cos(a)]); }
+  prof.push([-B, H, 1, 0]);
+  const pos = [], nrm = [], idx = [];
+  for (const [z, y, nz, ny] of prof) { pos.push(-W / 2, y, z, W / 2, y, z); nrm.push(0, ny, nz, 0, ny, nz); }
+  for (let i = 0; i + 1 < prof.length; i++) { const a = i * 2, b = a + 1, c = a + 3, d = a + 2; idx.push(a, b, c, a, c, d); }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+  g.setIndex(idx);
+  return g;
+}
+
+// Ciel procédural simple pour le rendu three.js (le natif a le sien).
+function skyTexture() {
+  const w = 256, h = 128, d = new Float32Array(w * h * 4);
+  const sun = new THREE.Vector3(Math.cos(0.6) * Math.sin(2.4), Math.sin(0.6), Math.cos(0.6) * Math.cos(2.4));
+  const v = new THREE.Vector3();
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const th = (y + 0.5) / h * Math.PI, ph = (x + 0.5) / w * Math.PI * 2;
+    v.set(Math.sin(th) * Math.sin(ph), Math.cos(th), Math.sin(th) * Math.cos(ph));
+    const up = v.y, i = (y * w + x) * 4;
+    let c = up > 0 ? [0.25 + 0.35 * (1 - up), 0.45 + 0.3 * (1 - up), 0.85 + 0.1 * (1 - up)] : [0.22, 0.2, 0.18];
+    const s = Math.max(0, v.dot(sun));
+    if (s > 0.9995) c = [60, 55, 48];
+    else c = c.map((k, j) => k + Math.pow(s, 64) * [1.5, 1.3, 1.0][j]);
+    d[i] = c[0]; d[i + 1] = c[1]; d[i + 2] = c[2]; d[i + 3] = 1;
+  }
+  const t = new THREE.DataTexture(d, w, h, THREE.RGBAFormat, THREE.FloatType);
+  t.mapping = THREE.EquirectangularReflectionMapping;
+  t.flipY = true;
+  t.needsUpdate = true;
+  return t;
+}
+
+// Contour de sélection du rendu three.js : masque des meshes marqués outline, bord dessiné par-dessus l'image.
+class Outline {
+  constructor() {
+    this.rt = new THREE.WebGLRenderTarget(1, 1);
+    this.quad = new FullScreenQuad(new THREE.ShaderMaterial({
+      uniforms: { mask: { value: null }, texel: { value: new THREE.Vector2() }, color: { value: new THREE.Color(0xf2c230) } },
+      vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: `uniform sampler2D mask; uniform vec2 texel; uniform vec3 color; varying vec2 vUv;
+        void main() {
+          float c = texture2D(mask, vUv).r, m = 0.0;
+          for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++) m = max(m, texture2D(mask, vUv + vec2(float(i), float(j)) * texel).r);
+          float a = clamp(m - c, 0.0, 1.0);
+          if (a < 0.01) discard;
+          gl_FragColor = vec4(color, a);
+        }`,
+      transparent: true, depthTest: false, depthWrite: false,
+    }));
+  }
+  render(r, scene, camera, size) {
+    const swapped = [];
+    let any = false;
+    scene.traverseVisible(o => {
+      if (!o.isMesh || o.userData.rasterOnly) return;
+      swapped.push([o, o.material, o.visible]);
+      if (o.userData.helper) o.visible = false;
+      else o.material = o.userData.outline ? WHITE : BLACK;
+      any ||= !!o.userData.outline;
+    });
+    if (any) {
+      if (this.rt.width !== size.x || this.rt.height !== size.y) this.rt.setSize(size.x, size.y);
+      const bg = scene.background, tm = r.toneMapping, sm = r.shadowMap.autoUpdate;
+      scene.background = null; r.shadowMap.autoUpdate = false;
+      r.setRenderTarget(this.rt); r.setClearColor(0x000000, 1); r.clear(); r.render(scene, camera);
+      r.setRenderTarget(null); r.setClearColor(0x000000, 0);
+      scene.background = bg; r.toneMapping = tm; r.shadowMap.autoUpdate = sm;
+    }
+    for (const [o, m, v] of swapped) { o.material = m; o.visible = v; }
+    if (!any) return;
+    this.quad.material.uniforms.mask.value = this.rt.texture;
+    this.quad.material.uniforms.texel.value.set(1 / size.x, 1 / size.y);
+    const ac = r.autoClear; r.autoClear = false;
+    this.quad.render(r);
+    r.autoClear = ac;
+  }
+}
+
 export class Viewport {
-  constructor(canvas) {
+  // opts.native : la page veut le rendu natif quand l'app Windows le propose (Builder).
+  constructor(canvas, opts = {}) {
     this.canvas = canvas;
-    const r = this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    const r = this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
     r.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     r.shadowMap.enabled = true;
-    r.shadowMap.type = THREE.PCFShadowMap;  // remplacé par le filtre de Poisson de Raster.hlsl (render.js)
-    r.toneMapping = THREE.NoToneMapping;
+    r.shadowMap.type = THREE.PCFShadowMap;
     r.outputColorSpace = THREE.SRGBColorSpace;
     r.setClearColor(0x000000, 0);
 
     this.scene = new THREE.Scene();
     this.overlay = new THREE.Scene();
-    this.studio = new Studio(this.scene);
-    this.settings = { ...RENDER_DEFAULTS };
+    this.settings = { ...LIGHT_DEFAULTS };
+    if (!opts.native) this.settings.ground = 'none';   // Rig Lab, Importer : ombre portée seule, comme avant
+    this.mode = 'resin';
+    this.materials = new Map();
+    this.quality = 'rt';
+    this.unitsPerMeter = 61;
+    this.floorY = null;          // hauteur du sol (sinon le point le plus bas de la figurine)
+    this.stats = null;           // statistiques du natif (fps, spp…)
+    this.onNative = null;        // la page suit l'état du natif ('starting' | 'on' | 'off' | 'error', message)
+    this.onHdri = null;          // HDRI chargé : { ok, name, rotation proposée }
+    this.backend = 'basic';
+    this.nativeState = 'off';
 
-    // Ombre portée sur le plateau en temps réel ; vrai sol pour le path tracer.
-    const shadow = new THREE.Mesh(new THREE.PlaneGeometry(8, 8), new THREE.ShadowMaterial({ opacity: 0.6, depthWrite: false }));
-    shadow.rotation.x = -Math.PI / 2;
-    shadow.position.y = -0.1;
-    shadow.receiveShadow = true;
-    shadow.userData.rasterOnly = true;
-    this.scene.add(shadow);
-    this.ptFloor = new THREE.Mesh(new THREE.CircleGeometry(30, 96), new THREE.MeshStandardMaterial({ color: 0x2a2c31, roughness: 0.6 }));
-    this.ptFloor.rotation.x = -Math.PI / 2;
-    this.ptFloor.position.y = -0.1005;
-    this.ptFloor.visible = false;
-    this.scene.add(this.ptFloor);
+    // environnement studio de three.js : rendu simple, et aides éclairées (pièce en main) en rendu natif
+    this.pmrem = new THREE.PMREMGenerator(r);
+    this.roomEnv = this.pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environment = this.roomEnv;
+    this.envTex = null;          // HDRI du rendu simple (PMREM) et son image (fond HDRI)
+    this.envBg = null;
+    this.envKey = '';
+
+    // scène du rendu simple : lumière ombrée, sol, cyclo, LookDev balls (le natif a les siens)
+    const stage = this.stage = new THREE.Group();
+    stage.userData.rasterOnly = true;
+    this.scene.add(stage);
+    const key = this.key = new THREE.DirectionalLight(0xffffff, 2.2);
+    key.castShadow = true;
+    key.shadow.mapSize.set(2048, 2048);
+    key.shadow.bias = -0.0004;
+    key.shadow.normalBias = 0.02;
+    stage.add(key, key.target);
+    const tag = m => { m.userData.rasterOnly = true; return m; };
+    this.catcher = tag(new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.5, depthWrite: false })));
+    this.catcher.rotation.x = -Math.PI / 2;
+    this.catcher.receiveShadow = true;
+    this.groundMat = new THREE.MeshStandardMaterial({ color: 0x5a5c60, roughness: 0.7 });
+    this.floor = tag(new THREE.Mesh(new THREE.CircleGeometry(40, 96), this.groundMat));
+    this.floor.rotation.x = -Math.PI / 2;
+    this.floor.receiveShadow = true;
+    this.cyclo = tag(new THREE.Mesh(new THREE.BufferGeometry(), this.groundMat));
+    this.cyclo.receiveShadow = true;
+    this.cycloH = 0;
+    const ball = new THREE.SphereGeometry(1, 64, 32);
+    this.balls = [
+      tag(new THREE.Mesh(ball, new THREE.MeshStandardMaterial({ color: new THREE.Color(0.18, 0.18, 0.18), roughness: 0.85 }))),
+      tag(new THREE.Mesh(ball, new THREE.MeshStandardMaterial({ color: 0xf5f5f7, metalness: 1, roughness: 0.02 }))),
+    ];
+    for (const b of this.balls) b.castShadow = b.receiveShadow = true;
+    stage.add(this.catcher, this.floor, this.cyclo, ...this.balls);
+    this.bounds = new THREE.Box3(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 2, 0.5));
+    this.boundsAt = -1e9;
+    this.outline = new Outline();
+
     this.grid = new THREE.GridHelper(4, 40, 0x3a3c42, 0x26282d);
     this.grid.position.y = -0.099;
     this.grid.visible = false;
@@ -111,7 +249,7 @@ export class Viewport {
       const up = () => { canvas.removeEventListener('pointermove', mv); canvas.removeEventListener('pointerup', up); };
       canvas.addEventListener('pointermove', mv); canvas.addEventListener('pointerup', up);
     }, true);
-    // Shift + clic droit glissé : tourne la lumière (environnement et lumières studio) comme Substance Painter.
+    // Shift + clic droit glissé : tourne l'HDRI (la lumière) comme Substance Painter.
     canvas.addEventListener('pointerdown', e => {
       if (!(e.shiftKey && !e.altKey && e.button === 2)) return;
       e.preventDefault(); e.stopImmediatePropagation();
@@ -138,104 +276,317 @@ export class Viewport {
     }, true);
     this.nav = createNavUI(this);
 
-    // Cibles : couleur HDR + profondeur (MSAA 4x comme le temps réel du moteur), masque de sélection.
-    this.hdr = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4, depthTexture: new THREE.DepthTexture(1, 1) });
-    this.mask = new THREE.WebGLRenderTarget(1, 1);
-    this.post = new Post();
-    this.maskTexel = new THREE.Vector2();
-
-    this.mode = 'resin';
-    this.materials = new Map();
-    this.quality = 'rt';
     this.clock = new THREE.Clock();
     this.onFrame = null;
     this.camAnim = null;
-    this.pt = null;
-    this.gi = null;
-    this.ssao = null;
-    this.ptState = { sig: 0, changedAt: 0, dirty: true, studio: -1, spp: 0 };
-    this.unitsPerMeter = 61;
-
+    this.size = new THREE.Vector2(1, 1);
     new ResizeObserver(() => this.resize()).observe(canvas.parentElement);
     this.resize();
+    this.applyBasic();
     r.setAnimationLoop(() => this.frame());
+    if (opts.native && window.plasmaDesktop?.native?.available) this.startNative();
   }
 
+  // ---------------------------------------------------------------- matériaux (clay, texture, filaire)
   material(tag) {
     const key = this.mode + ':' + tag;
     if (!this.materials.has(key)) {
       const base = this.mode === 'paint' ? (PAINT[tag] || PAINT.imported) : RESIN;
       const m = new THREE.MeshPhysicalMaterial(base);
+      if (this.mode !== 'paint') m.color.set(this.settings.clayColor || RESIN.color);
       if (this.mode === 'wire') m.wireframe = true;
       this.materials.set(key, m);
     }
     return this.materials.get(key);
   }
+  setMode(mode) { this.mode = mode; this.pushSettings(); }
 
-  setMode(mode) { this.mode = mode; }
-
-  // Réglages de rendu (panneau Rendu). Ceux de l'environnement passent au studio.
+  // ---------------------------------------------------------------- réglages (espace Lighting)
   setRender(patch) {
-    const envChanged = 'env' in patch && patch.env !== this.studio.state.env;
-    Object.assign(this.settings, patch);
+    const prev = this.settings;
+    this.settings = { ...prev, ...patch };
     const s = this.settings;
-    const st = { env: s.env, intensity: s.envIntensity, rotation: s.envRotation, visible: s.envVisible };
-    // Changer d'environnement remet ses lumières par défaut (studio pour les dégradés, soleil pour ciel / HDRI).
-    if ('studioLights' in patch || !envChanged) st.lights = s.studioLights;
-    this.studio.set(st);
-    s.studioLights = this.studio.state.lights;
-    this.configurePT();
+    if (!QUALITIES.includes(s.quality)) s.quality = 'rt';
+    if ('quality' in patch) this.quality = s.quality;
+    if (patch.clayColor && patch.clayColor !== prev.clayColor)
+      for (const [k, m] of this.materials) if (!k.startsWith('paint:')) m.color.set(s.clayColor);
+    if ('hdri' in patch && patch.hdri !== prev.hdri) this.hdriChanged = true;
+    this.applyBasic();
+    this.pushSettings();
   }
-
-  async setHDRI(file) {
-    await this.studio.setHDRI(file);
-    Object.assign(this.settings, { env: 'hdri', studioLights: this.studio.state.lights });
-  }
-
-  configurePT() {
-    if (!this.pt) return;
-    const s = this.settings;
-    const focus = this.camera.position.distanceTo(this.controls.target);
-    this.pt.configure({ bounces: s.bounces, filterGlossy: s.filterGlossy, denoise: s.denoise, dof: s.dof, fStop: s.fStop, focus, unitsPerMeter: this.unitsPerMeter });
-    this.ptState.dirty = true;
-    this.ptState.changedAt = performance.now();
-  }
-
-  async setQuality(q) {
-    this.quality = q;
-    const hq = q !== 'rt';
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio * (hq ? 1.5 : 1), hq ? 3 : 2));
-    this.studio.setShadowSize(hq ? 4096 : 2048);
-    this.resize();
-    if (q === 'bhq' && !this.gi) {
-      this.gi = new SoftGI(this.renderer);
-      this.ssao = new SSAO();
-      this.resize();
-    }
-    if (q === 'pt' && !this.pt) {
-      this.ptLoading = true;
-      try { this.pt = await PathTrace.create(this.renderer); }
-      finally { this.ptLoading = false; }
-      this.configurePT();
-    }
-  }
-
+  async setQuality(q) { this.setRender({ quality: q }); }
   rotateLight(step = Math.PI / 4) {
-    this.setRender({ envRotation: (this.settings.envRotation + step) % (Math.PI * 2) });
+    const T = Math.PI * 2;
+    this.setRender({ envRotation: (((this.settings.envRotation + step) % T) + T) % T });
+  }
+  // Le path tracing n'existe qu'en rendu natif.
+  get canPathTrace() { return this.backend === 'native'; }
+  get spp() { return this.backend === 'native' && this.settings.quality === 'pt' ? this.stats?.spp || 0 : 0; }
+
+  // HDRI choisi dans la bibliothèque de l'espace Lighting : { id, path?, url?, file? } (file : File du rendu simple).
+  // Le natif lit le fichier lui-même (chemin) ; le rendu simple passe par HDRLoader / EXRLoader.
+  setHdri(entry, { autoRotate = false } = {}) {
+    this.hdriEntry = entry || null;
+    this.autoRotate = autoRotate;
+    this.setRender({ hdri: entry ? entry.id : '' });
+    this.hdriChanged = true;
+    this.pushHdri();
+    this.loadBasicEnv();
   }
 
+  pushSettings() {
+    if (this.backend !== 'native' || !this.nativeSync) return;
+    const s = this.settings;
+    const q = s.quality;
+    this.nativeSync.send({
+      cmd: 'settings',
+      quality: q, ev: +s.ev, tonemapper: +s.tonemapper, vignette: +s.vignette,
+      envIntensity: +s.envIntensity, envRotation: +s.envRotation, envSun: !!s.envSun,
+      background: s.background, bgColor: srgb(s.bgColor), bgColor2: srgb(s.bgColor2),
+      ground: s.ground, groundColor: srgb(s.groundColor), groundRoughness: +s.groundRoughness,
+      lookdevBalls: !!s.lookdevBalls, ballsSide: s.ballsSide, ballsScale: +s.ballsScale,
+      ao: !!s.ao, aoRadius: +s.aoRadius, samples: +s.samples, bounces: +s.bounces, denoise: !!s.denoise,
+      wireframe: this.mode === 'wire' ? 1 : 0,
+    });
+  }
+  pushHdri() {
+    if (this.backend !== 'native' || !this.nativeSync || !this.hdriChanged) return;
+    this.hdriChanged = false;
+    const e = this.hdriEntry;
+    if (e && e.path) this.nativeSync.send({ cmd: 'hdri', path: e.path });
+    else this.nativeSync.send({ cmd: 'hdri', sky: true });
+  }
+
+  // ---------------------------------------------------------------- rendu natif
+  async startNative() {
+    const api = window.plasmaDesktop.native;
+    this.nativeApi = api;
+    this.setNativeState('starting');
+    api.onEvent(ev => this.onNativeEvent(ev));
+    let res;
+    try { res = await api.start(); } catch (err) { res = { ok: false, error: err.message }; }
+    if (!res?.ok) { this.setNativeState('error', res?.error || tr('PlasmaView.exe introuvable', 'PlasmaView.exe not found')); this.loadBasicEnv(); return; }
+    if (res.ready) this.onNativeEvent({ ev: 'ready', ...res.ready });
+  }
+  setNativeState(st, msg = '') {
+    this.nativeState = st;
+    this.nativeMsg = msg;
+    this.onNative?.(st, msg);
+  }
+  onNativeEvent(ev) {
+    switch (ev.ev) {
+      case 'ready':
+        this.nativeInfo = ev;
+        this.nativeSync = new NativeSync(this.nativeApi, this);
+        this.nativeSync.reset();
+        this.setBackend('native');
+        this.hdriChanged = true;
+        this.pushSettings();
+        this.pushHdri();
+        this.setNativeState('on', ev.adapter || '');
+        break;
+      case 'stats': this.stats = ev; break;
+      case 'hdri':
+        if (ev.ok && this.autoRotate) { this.autoRotate = false; this.setRender({ envRotation: ((ev.rotation % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) }); }
+        this.onHdri?.(ev);
+        break;
+      case 'error':
+        console.warn('[PlasmaView]', ev.msg);
+        if (ev.fatal || /^moteur|fenêtre|CreateWindow/.test(ev.msg || '')) { this.setNativeState('error', ev.msg); this.setBackend('basic'); this.loadBasicEnv(); }
+        break;
+      case 'exit':
+        this.nativeSync = null;
+        this.setNativeState('error', tr(`Le rendu natif s'est arrêté (code ${ev.code})`, `Native rendering stopped (code ${ev.code})`));
+        this.setBackend('basic');
+        this.loadBasicEnv();
+        break;
+    }
+  }
+  setBackend(b) {
+    if (this.backend === b) return;
+    this.backend = b;
+    document.documentElement.classList.toggle('native-vp', b === 'native');
+    if (b !== 'native') this.clearHole();
+    this.holeKey = '';
+    this.applyBasic();
+    this.loadBasicEnv();
+  }
+
+  // La page est opaque partout sauf sur le viewport, où le natif se voit à travers (css : html.native-vp).
+  updateHole() {
+    const vp = this.canvas.parentElement, r = vp.getBoundingClientRect();
+    const panel = vp.closest('.viewport-panel');
+    const pr = panel ? panel.getBoundingClientRect() : null;
+    const key = [r.left, r.top, r.width, r.height, pr?.left, pr?.top].map(x => Math.round(x || 0)).join();
+    if (key === this.holeKey) return;
+    this.holeKey = key;
+    const rad = parseFloat(getComputedStyle(vp).borderTopLeftRadius) || 0;
+    const hole = (x, y, w, h) => {
+      const k = Math.min(rad, w / 2, h / 2);
+      return `path(evenodd, "M-50000 -50000 H50000 V50000 H-50000 Z M${x + k} ${y} H${x + w - k} A${k} ${k} 0 0 1 ${x + w} ${y + k} V${y + h - k} A${k} ${k} 0 0 1 ${x + w - k} ${y + h} H${x + k} A${k} ${k} 0 0 1 ${x} ${y + h - k} V${y + k} A${k} ${k} 0 0 1 ${x + k} ${y} Z")`;
+    };
+    const st = document.documentElement.style;
+    st.setProperty('--vp-hole-page', hole(r.left, r.top, r.width, r.height));
+    if (panel) st.setProperty('--vp-hole-panel', hole(r.left - pr.left - panel.clientLeft, r.top - pr.top - panel.clientTop, r.width, r.height));
+  }
+  clearHole() {
+    const st = document.documentElement.style;
+    st.removeProperty('--vp-hole-page');
+    st.removeProperty('--vp-hole-panel');
+  }
+
+  frameNative() {
+    const ns = this.nativeSync, r = this.renderer;
+    this.updateHole();
+    ns.syncRect(this.canvas.parentElement);
+    ns.syncCamera(this.camera, this.controls.target);
+    ns.sync(this.scene, { floorY: this.floorY });
+    // three.js : profondeur des surfaces du natif (les aides passent derrière la figurine), puis les aides
+    const saved = [];
+    this.scene.traverseVisible(o => { if (isNativeSurface(o)) { saved.push([o, o.material]); o.material = DEPTH_ONLY; } });
+    const bg = this.scene.background;
+    this.scene.background = null;
+    this.stage.visible = false;
+    r.toneMapping = THREE.ACESFilmicToneMapping;
+    r.toneMappingExposure = 1;
+    r.shadowMap.autoUpdate = false;
+    r.setClearColor(0x000000, 0);
+    r.clear();
+    r.render(this.scene, this.camera);
+    r.shadowMap.autoUpdate = true;
+    this.scene.background = bg;
+    for (const [o, m] of saved) o.material = m;
+  }
+
+  // ---------------------------------------------------------------- rendu simple (three.js)
+  applyBasic() {
+    const s = this.settings, r = this.renderer;
+    const native = this.backend === 'native';
+    this.stage.visible = !native;
+    if (native) { this.scene.background = null; this.scene.environment = this.roomEnv; this.scene.environmentIntensity = 1; return; }
+    const TM = [THREE.ACESFilmicToneMapping, THREE.AgXToneMapping, THREE.AgXToneMapping, THREE.LinearToneMapping];
+    r.toneMapping = TM[+s.tonemapper] ?? THREE.ACESFilmicToneMapping;
+    r.toneMappingExposure = Math.pow(2, +s.ev) * (+s.tonemapper === 2 ? 1.1 : 1);
+    const env = this.envTex || this.roomEnv;
+    this.scene.environment = env;
+    this.scene.environmentIntensity = +s.envIntensity;
+    this.scene.environmentRotation.set(0, +s.envRotation, 0);
+    if (s.background === 'hdri') {
+      this.scene.background = this.envBg || env;
+      this.scene.backgroundIntensity = +s.envIntensity;
+      this.scene.backgroundRotation.set(0, +s.envRotation, 0);
+      this.scene.backgroundBlurriness = 0;
+    } else if (s.background === 'gradient') {
+      const key = s.bgColor + s.bgColor2;
+      if (this.gradKey !== key) {
+        this.gradKey = key;
+        const c = document.createElement('canvas'); c.width = 4; c.height = 256;
+        const g = c.getContext('2d'), gr = g.createLinearGradient(0, 0, 0, 256);
+        gr.addColorStop(0, s.bgColor); gr.addColorStop(1, s.bgColor2);
+        g.fillStyle = gr; g.fillRect(0, 0, 4, 256);
+        this.gradTex?.dispose();
+        this.gradTex = new THREE.CanvasTexture(c);
+        this.gradTex.colorSpace = THREE.SRGBColorSpace;
+      }
+      this.scene.background = this.gradTex;
+    } else {
+      this.scene.background = new THREE.Color(s.bgColor);
+    }
+    this.groundMat.color.set(s.groundColor);
+    this.groundMat.roughness = +s.groundRoughness;
+    this.placeStage();
+  }
+
+  async loadBasicEnv() {
+    // en rendu natif (ou pendant son démarrage) l'HDRI est lu par le moteur : rien à charger ici
+    if (this.backend === 'native' || this.nativeState === 'starting') return;
+    const e = this.hdriEntry, key = e ? e.id : '';
+    if (key === this.envKey) return;
+    this.envKey = key;
+    let tex = null;
+    try {
+      if (e && e.id === 'sky') tex = skyTexture();
+      else if (e && (e.url || e.file)) {
+        const name = (e.file?.name || e.url || '').toLowerCase();
+        const loader = /\.exr(\?|$)/.test(name) ? new EXRLoader() : /\.hdr(\?|$)/.test(name) ? new HDRLoader() : new THREE.TextureLoader();
+        if (e.file) { const u = URL.createObjectURL(e.file); try { tex = await loader.loadAsync(u); } finally { URL.revokeObjectURL(u); } }
+        else tex = await loader.loadAsync(e.url);
+        if (loader instanceof THREE.TextureLoader) tex.colorSpace = THREE.SRGBColorSpace;
+      }
+    } catch (err) { console.warn('HDRI', err); tex = null; }
+    if (key !== this.envKey) return;   // un autre choix est arrivé entre-temps
+    this.envTex?.dispose(); this.envBg?.dispose();
+    this.envTex = this.envBg = null;
+    if (tex) {
+      tex.mapping = THREE.EquirectangularReflectionMapping;
+      this.envBg = tex;
+      this.envTex = this.pmrem.fromEquirectangular(tex).texture;
+    }
+    this.onHdri?.({ ok: !!tex || !e, name: e?.name || '' });
+    this.applyBasic();
+  }
+
+  // Cadre de la figurine (sans aides ni scène du rendu simple) : sol, cyclo, balls et lumière se placent dessus.
+  figureBounds() {
+    const box = new THREE.Box3(), b = new THREE.Box3();
+    this.scene.traverseVisible(o => {
+      if (!o.isMesh || o.userData.helper || o.userData.rasterOnly) return;
+      if (o.isSkinnedMesh) { if (!o.boundingBox) o.computeBoundingBox(); b.copy(o.boundingBox).applyMatrix4(o.matrixWorld); }
+      else { if (!o.geometry.boundingBox) o.geometry.computeBoundingBox(); b.copy(o.geometry.boundingBox).applyMatrix4(o.matrixWorld); }
+      box.union(b);
+    });
+    return box;
+  }
+  placeStage() {
+    const s = this.settings, bx = this.bounds;
+    const floorY = this.floorY ?? bx.min.y;
+    const h = Math.max(bx.max.y - floorY, 0.05);
+    const cx = (bx.min.x + bx.max.x) / 2, cz = (bx.min.z + bx.max.z) / 2;
+    this.catcher.visible = s.ground === 'none';
+    this.catcher.position.set(cx, floorY + 0.0005, cz);
+    this.catcher.scale.setScalar(h * 6);
+    this.floor.visible = s.ground === 'floor';
+    this.floor.position.set(cx, floorY - 0.002 * h, cz);
+    this.cyclo.visible = s.ground === 'cyclo';
+    if (this.cyclo.visible && Math.abs(h - this.cycloH) > 0.05 * this.cycloH) {
+      this.cycloH = h;
+      this.cyclo.geometry.dispose();
+      this.cyclo.geometry = cycloGeometry(h);
+    }
+    this.cyclo.position.set(cx, floorY - 0.002 * h, cz);
+    const r = 0.09 * h * Math.max(0.2, +s.ballsScale), left = s.ballsSide === 'left';
+    const x0 = left ? bx.min.x - 0.3 * h - r : bx.max.x + 0.3 * h + r, step = (left ? -1 : 1) * 2.6 * r;
+    this.balls.forEach((b, k) => { b.visible = !!s.lookdevBalls; b.scale.setScalar(r); b.position.set(x0 + step * k, floorY + r, cz); });
+    // lumière principale : vient du haut de l'HDRI tourné (en face, à droite), ombre serrée sur la figurine
+    const a = +s.envRotation + 0.6, d = h * 4;
+    this.key.position.set(cx + Math.sin(a) * d * 0.7, floorY + d * 0.8, cz + Math.cos(a) * d * 0.7);
+    this.key.target.position.set(cx, floorY + h * 0.45, cz);
+    this.key.intensity = 2.2 * +s.envIntensity * (s.envSun ? 1 : 0.35);
+    const sc = this.key.shadow.camera, ext = Math.max(h, bx.max.x - bx.min.x, bx.max.z - bx.min.z) * 0.9 + (s.lookdevBalls ? 6 * r : 0);
+    sc.left = -ext; sc.right = ext; sc.top = ext; sc.bottom = -ext; sc.near = d * 0.2; sc.far = d * 2.5;
+    sc.updateProjectionMatrix();
+  }
+
+  frameBasic() {
+    const r = this.renderer, now = performance.now();
+    if (now - this.boundsAt > 400) {
+      this.boundsAt = now;
+      const b = this.figureBounds();
+      if (!b.isEmpty() && (!b.min.equals(this.bounds.min) || !b.max.equals(this.bounds.max))) { this.bounds.copy(b); this.placeStage(); }
+    }
+    r.setClearColor(0x000000, 0);
+    r.clear();
+    r.render(this.scene, this.camera);
+    this.outline.render(r, this.scene, this.camera, r.getDrawingBufferSize(this.size));
+  }
+
+  // ---------------------------------------------------------------- vue
   resize() {
     const p = this.canvas.parentElement;
     const w = Math.max(1, p.clientWidth), h = Math.max(1, p.clientHeight);
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    const b = this.renderer.getDrawingBufferSize(new THREE.Vector2());
-    this.hdr.setSize(b.x, b.y);
-    this.mask.setSize(b.x, b.y);
-    this.maskTexel.set(1 / b.x, 1 / b.y);
-    if (this.ssao) this.ssao.setSize(b.x, b.y);
-    if (this.pt) this.pt.pt.renderScale = this.quality === 'pt' ? Math.min(1, 1.25 / this.renderer.getPixelRatio()) : 1;
   }
 
   // Un clic qui navigue (Alt, ou outil de la barre de navigation) ne sélectionne rien et ne prend pas le gizmo.
@@ -306,123 +657,6 @@ export class Viewport {
     this.camAnim = { t: 0, orbit: true, from: off.clone(), q: new THREE.Quaternion().setFromUnitVectors(off.clone().normalize(), to), fromT: t.clone(), toT: t.clone() };
   }
 
-  // Signature de ce que voit le path tracer : si elle change, la scène est reconstruite quand elle se stabilise.
-  // skipHelpers : sans les aides (anneaux de sockets animés…), pour la GI des sondes.
-  signature(skipHelpers = false) {
-    let s = 0, n = 0;
-    this.scene.traverseVisible(o => {
-      if (!o.isMesh || (skipHelpers && (o.userData.helper || o.userData.rasterOnly))) return;
-      n++;
-      const e = o.matrixWorld.elements;
-      let k = 0;
-      for (let i = 0; i < 15; i++) k += e[i] * (i + 1.37);
-      s += k * ((n % 13) + 1) + o.material.id * 0.013 + o.geometry.id * 0.007;
-    });
-    return s + n * 1000.5;
-  }
-
-  buildPT() {
-    const hidden = [];
-    this.scene.traverse(o => {
-      if (o.isMesh && o.visible && (o.userData.helper || o.userData.rasterOnly)) { o.visible = false; hidden.push(o); }
-    });
-    this.ptFloor.visible = true;
-    this.studio.beginPT();
-    try { this.pt.build(this.scene, this.camera); }
-    finally {
-      this.studio.endPT();
-      this.ptFloor.visible = false;
-      for (const o of hidden) o.visible = true;
-    }
-  }
-
-  // Path tracing : reconstruit après 0.25 s sans changement, sinon un échantillon de plus.
-  stepPT() {
-    const P = this.ptState, now = performance.now();
-    const sig = this.signature() + this.studio.version * 0.5;
-    if (sig !== P.sig) { P.sig = sig; P.changedAt = now; P.dirty = true; }
-    if (P.dirty) {
-      if (now - P.changedAt < 250 || this.camAnim) return null;
-      this.configurePT();
-      P.dirty = false;
-      this.buildPT();
-    }
-    this.pt.settings.focus = this.camera.position.distanceTo(this.controls.target);
-    // Caméra en mouvement : on garde le temps réel (chaque image repartirait d'un échantillon bruité),
-    // l'accumulation reprend 0.15 s après l'arrêt.
-    if (this.pt.syncCamera(this.camera)) P.movedAt = now;
-    if (now - (P.movedAt || 0) < 150) return null;
-    return this.pt.sample();
-  }
-
-  // Masque de sélection : les meshes marqués outline en blanc, le reste en noir (occultation comprise).
-  renderMask() {
-    const swapped = [];
-    let any = false;
-    this.scene.traverseVisible(o => {
-      if (!o.isMesh || o.userData.rasterOnly) return;
-      swapped.push([o, o.material]);
-      if (o.userData.helper) o.visible = false;
-      else o.material = o.userData.outline ? WHITE : BLACK;
-      any ||= !!o.userData.outline;
-    });
-    if (any) {
-      const bg = this.scene.background, sm = this.renderer.shadowMap;
-      sm.autoUpdate = false;
-      this.scene.background = null;
-      this.renderer.setRenderTarget(this.mask);
-      this.renderer.setClearColor(0x000000, 1);
-      this.renderer.clear();
-      this.renderer.render(this.scene, this.camera);
-      this.renderer.setClearColor(0x000000, 0);
-      this.scene.background = bg;
-      sm.autoUpdate = true;
-    }
-    for (const [o, m] of swapped) { o.material = m; o.visible = true; }
-    return any;
-  }
-
-  // Prépare la scène pour les captures des sondes : sol réel (comme le path tracer), aides masquées, maillages low à
-  // la place des high (1,7 M triangles inutiles dans un cube de 16 px), ombres déjà calculées, environnement en fond.
-  giCapture(fn) {
-    const r = this.renderer, sc = this.scene, saved = [];
-    const byName = new Map();
-    sc.traverse(o => { if (o.isMesh && o.name) byName.set(o.name, o); });
-    sc.traverse(o => {
-      if (!o.isMesh || !o.visible) return;
-      if (o.userData.helper || o.userData.rasterOnly) { saved.push([o, true]); o.visible = false; return; }
-      const low = /_high$/.test(o.name) && byName.get(o.name.replace(/_high$/, '_low'));
-      if (low && !low.visible) { saved.push([o, true], [low, false]); o.visible = false; low.visible = true; }
-    });
-    const bg = [sc.background, sc.backgroundIntensity, sc.backgroundBlurriness, sc.backgroundRotation.clone()];
-    sc.background = sc.environment;
-    sc.backgroundIntensity = sc.environmentIntensity;
-    sc.backgroundBlurriness = 0.35;
-    sc.backgroundRotation.copy(sc.environmentRotation);
-    this.ptFloor.visible = true;
-    const au = r.shadowMap.autoUpdate;
-    r.shadowMap.autoUpdate = false;
-    try { fn(); }
-    finally {
-      r.shadowMap.autoUpdate = au;
-      this.ptFloor.visible = false;
-      [sc.background, sc.backgroundIntensity, sc.backgroundBlurriness] = bg;
-      sc.backgroundRotation.copy(bg[3]);
-      for (const [o, v] of saved) o.visible = v;
-    }
-  }
-
-  stepGI() {
-    const s = this.settings;
-    this.scene.traverse(o => {
-      if (!o.isMesh) return;
-      if (Array.isArray(o.material)) o.material.forEach(hookMaterial); else hookMaterial(o.material);
-    });
-    HQ_UNIFORMS.uHqStrength.value = s.giStrength;
-    this.gi.freeze = !!s.giFreeze;
-    this.gi.update(this.scene, this.signature(true) + this.studio.version * 0.5, fn => this.giCapture(fn));
-  }
-
   frame() {
     const dt = Math.min(this.clock.getDelta(), 0.1);
     if (this.camAnim) {
@@ -436,39 +670,10 @@ export class Viewport {
     }
     this.controls.update();
     if (this.onFrame) this.onFrame(dt);
-    const r = this.renderer, s = this.settings;
+    const r = this.renderer;
     this.scene.updateMatrixWorld();
-
-    const bhq = this.quality === 'bhq' && this.gi;
-    HQ_UNIFORMS.uHqOn.value = bhq ? 1 : 0;
-    if (bhq) this.stepGI();
-
-    r.setRenderTarget(this.hdr);
-    r.render(this.scene, this.camera);
-    const sel = this.renderMask();
-    const ao = bhq && s.aoStrength > 0 ? this.ssao.render(r, this.hdr.depthTexture, this.camera, s.aoRadius) : null;
-
-    let out = null;
-    if (this.quality === 'pt' && this.pt) out = this.stepPT();
-    this.spp = out ? out.spp : 0;
-
-    r.setRenderTarget(null);
-    this.post.render(r, {
-      color: out ? out.tex : this.hdr.texture,
-      premult: !out,
-      denoised: out?.denoised,
-      keepRaw: out?.keepRaw,
-      raster: out ? this.hdr.texture : null,
-      ptMix: out ? Math.min(Math.max((out.spp - 2) / 14, 0), 1) : 1,
-      depth: this.hdr.depthTexture,
-      ao, aoStrength: s.aoStrength,
-      mask: sel ? this.mask.texture : null,
-      maskTexel: this.maskTexel,
-      exposure: Math.pow(2, s.ev),
-      vignette: s.vignette,
-      mode: s.tonemapper,
-      aspect: this.camera.aspect,
-    });
+    if (this.backend === 'native' && this.nativeSync) this.frameNative();
+    else this.frameBasic();
     r.autoClear = false;
     this.gizmo.update();
     r.render(this.overlay, this.camera);
@@ -477,30 +682,35 @@ export class Viewport {
   }
 }
 
-// Petit moteur de vignettes : même studio et même passe finale, rendu hors écran en PNG.
+// Petit moteur de vignettes (three.js) : environnement studio, une lumière, fond dégradé, rendu hors écran en PNG.
 export class Thumbs {
   constructor(w = 160, h = 200) {
     this.canvas = document.createElement('canvas');
-    this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: false, preserveDrawingBuffer: true });
+    this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true, alpha: true, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(1);
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    this.renderer.toneMapping = THREE.NoToneMapping;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.setClearColor(0x000000, 0);
     this.scene = new THREE.Scene();
-    this.studio = new Studio(this.scene, { shadowSize: 1024 });
+    const pm = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pm.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.9;
+    const c = document.createElement('canvas'); c.width = 4; c.height = 128;
+    const g = c.getContext('2d'), gr = g.createLinearGradient(0, 0, 0, 128);
+    gr.addColorStop(0, '#26282d'); gr.addColorStop(1, '#16171a');
+    g.fillStyle = gr; g.fillRect(0, 0, 4, 128);
+    this.scene.background = new THREE.CanvasTexture(c);
+    this.scene.background.colorSpace = THREE.SRGBColorSpace;
+    this.key = new THREE.DirectionalLight(0xffffff, 1.6);
+    this.scene.add(this.key, this.key.target);
     this.camera = new THREE.PerspectiveCamera(28, w / h, 0.01, 50);
-    this.mat = new THREE.MeshPhysicalMaterial(RESIN);
-    this.rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: 4 });
-    this.post = new Post(0x232429, 0x18191c);
-    this.mode = RENDER_DEFAULTS.tonemapper;
+    this.mode = 0;
     this.setSize(w, h);
   }
 
   setSize(w, h) {
     this.w = w; this.h = h;
     this.renderer.setSize(w, h, false);
-    this.rt.setSize(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
   }
@@ -517,15 +727,9 @@ export class Thumbs {
     const dist = r / Math.tan(fov / 2) * pad + Math.max(s.x, s.z) / 2;
     this.camera.position.copy(c).addScaledVector(dir.clone().normalize(), dist);
     this.camera.lookAt(c);
-    // Les lumières visent toujours la pièce, centrée ou non sur la figurine.
-    const off = c.clone().sub(new THREE.Vector3(0, 0.9, 0));
-    const lights = [...this.studio.dir, this.studio.sun];
-    for (const l of lights) { l.position.add(off); l.target.position.add(off); }
-    this.renderer.setRenderTarget(this.rt);
+    this.key.position.copy(this.camera.position).add(new THREE.Vector3(dist * 0.6, dist * 0.8, 0));
+    this.key.target.position.copy(c);
     this.renderer.render(this.scene, this.camera);
-    this.renderer.setRenderTarget(null);
-    this.post.render(this.renderer, { color: this.rt.texture, exposure: 1, vignette: 0, mode: this.mode, aspect: this.camera.aspect });
-    for (const l of lights) { l.position.sub(off); l.target.position.sub(off); }
     const url = this.canvas.toDataURL('image/png');
     this.scene.remove(obj);
     if (parent) parent.add(obj);
