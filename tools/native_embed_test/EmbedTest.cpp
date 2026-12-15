@@ -6,6 +6,7 @@
 // Commandes sur stdin (une par ligne) : rect x y w h (pixels physiques, coin client de la fenêtre Electron),
 // click sx sy (écran), drag x0 y0 x1 y1 (écran, bouton gauche), quit.
 #include <windows.h>
+#include <shellapi.h>
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
