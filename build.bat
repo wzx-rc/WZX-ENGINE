@@ -1,7 +1,7 @@
 @echo off
 rem Builds the vp3d module (static lib), its shaders and the Viewport3D demo app.
 rem The C++ runtime is linked statically (/MT): an exported game needs no Visual C++ redistributable.
-rem Usage: build.bat [debug]
+rem Usage: build.bat [debug | plasmaview]   (plasmaview: shaders, vp3d and the Plasma Builder viewport only)
 setlocal
 cd /d "%~dp0"
 
@@ -68,6 +68,7 @@ del /q build\obj\vp3d\*.obj build\obj\app\*.obj 2>nul
 echo [2/5] vp3d module
 cl %CFLAGS% %DLSSDEF% /c src\vp3d\*.cpp /Fo:build\obj\vp3d\ || exit /b 1
 lib /nologo /OUT:build\lib\vp3d.lib build\obj\vp3d\*.obj || exit /b 1
+if /i "%1"=="plasmaview" goto :plasmaview
 
 echo [3/5] Dear ImGui (third_party\imgui, built once)
 rem IMGUI_ENABLE_TEST_ENGINE: the item hooks the editor self-test uses to find and click the widgets (SelfTest.cpp);
@@ -95,4 +96,16 @@ del /q build\obj\rcviewer\*.obj 2>nul
 cl %CFLAGS% /c src\rcviewer\*.cpp src\app\ImGuiLayer.cpp src\app\Theme.cpp src\app\Content.cpp /Fo:build\obj\rcviewer\ || exit /b 1
 link /nologo /OUT:%OUT%\RCViewer.exe build\obj\rcviewer\*.obj build\obj\app\wzx.res build\lib\vp3d.lib build\lib\imgui_te_mt.lib %DLSSLIB% d3d12.lib dxgi.lib d3dcompiler.lib windowscodecs.lib user32.lib gdi32.lib ole32.lib shell32.lib shcore.lib comdlg32.lib dwmapi.lib /SUBSYSTEM:WINDOWS || exit /b 1
 
-echo Build OK: %OUT%\Viewport3D.exe %OUT%\RCViewer.exe
+:plasmaview
+rem Plasma Builder native viewport (src\plasmaview): the 3D view of the Electron app (web\plasma-builder\desktop),
+rem drawn under its page; no editor UI
+if not exist build\obj\plasmaview mkdir build\obj\plasmaview
+del /q build\obj\plasmaview\*.obj 2>nul
+cl %CFLAGS% /c src\plasmaview\*.cpp /Fo:build\obj\plasmaview\ || exit /b 1
+link /nologo /OUT:%OUT%\PlasmaView.exe build\obj\plasmaview\*.obj build\lib\vp3d.lib %DLSSLIB% d3d12.lib dxgi.lib d3dcompiler.lib windowscodecs.lib user32.lib gdi32.lib ole32.lib shell32.lib shcore.lib dwmapi.lib /SUBSYSTEM:WINDOWS || exit /b 1
+if /i "%1"=="plasmaview" (
+    echo Build OK: %OUT%\PlasmaView.exe
+    exit /b 0
+)
+
+echo Build OK: %OUT%\Viewport3D.exe %OUT%\RCViewer.exe %OUT%\PlasmaView.exe
